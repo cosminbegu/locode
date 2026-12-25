@@ -104,3 +104,5 @@ npm run tui      # terminal version
 ## Licence
 
 [MIT](LICENSE)
+
+File icons are from [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme), MIT License.

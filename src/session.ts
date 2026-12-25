@@ -20,7 +20,7 @@ import { isDocument, readDocument } from "./documents.ts";
 import { type FindOptions, type FindResult, find, replaceIn } from "./find.ts";
 import { addUsage, monthUsage, noUsage, recordUsage, type Usage } from "./usage.ts";
 import { type Backend, chat, type FimTarget, infill, meter, type Message, probe, type ToolCall } from "./llm.ts";
-import { CodeIndex, listEmptyFolders, listFiles } from "./search.ts";
+import { CodeIndex, listAll, listEmptyFolders } from "./search.ts";
 import { checkProfile, keyOf, type Profile, profileKey, type Score } from "./profiles.ts";
 import { sandboxAvailable } from "./sandbox.ts";
 import { outsideScope, parseScope } from "./scope.ts";
@@ -71,7 +71,7 @@ export type SessionEvent =
   | { type: "entry"; entry: Entry }
   | { type: "entries"; entries: Entry[] }
   | { type: "status"; status: Status }
-  | { type: "files"; files: string[]; emptyFolders: string[] }
+  | { type: "files"; files: string[]; others: string[]; emptyFolders: string[] }
   | { type: "written"; path: string; text: string | null }
   | { type: "disk" }
   | { type: "git"; repo: boolean; branch: string; changes: number }
@@ -688,9 +688,9 @@ export class Session {
   }
 
   async refreshFiles() {
-    const [files, emptyFolders] = await Promise.all([listFiles(this.root), listEmptyFolders(this.root)]);
+    const [{ files, others }, emptyFolders] = await Promise.all([listAll(this.root), listEmptyFolders(this.root)]);
     this.files = files;
-    this.emit({ type: "files", files, emptyFolders });
+    this.emit({ type: "files", files, others, emptyFolders });
     void this.gitChanged();
   }
 

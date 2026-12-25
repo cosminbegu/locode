@@ -1,10 +1,17 @@
 import { chmodSync, copyFileSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { build } from "esbuild";
 
 rmSync("dist", { recursive: true, force: true });
 mkdirSync("dist/ui", { recursive: true });
+// Pictures for the file list. Only the ones that can appear are copied.
+const theme = JSON.parse(readFileSync("node_modules/material-icon-theme/dist/material-icons.json", "utf8"));
+const icons = { names: theme.fileNames, endings: { ...theme.fileExtensions, gguf: "database", safetensors: "database" }, folders: theme.folderNames, opened: theme.folderNamesExpanded };
+mkdirSync("dist/ui/icons");
+for (const name of new Set(["file", "folder", "folder-open", ...Object.values(icons).flatMap((m) => Object.values(m))])) copyFileSync(join("node_modules/material-icon-theme/dist", theme.iconDefinitions[name].iconPath), `dist/ui/icons/${name}.svg`);
+copyFileSync("node_modules/material-icon-theme/LICENSE", "dist/ui/icons/LICENSE");
 const monaco = "node_modules/monaco-editor/esm/vs";
-const common = { bundle: true, minify: true, logLevel: "warning", define: { __VERSION__: JSON.stringify(JSON.parse(readFileSync("package.json", "utf8")).version) } };
+const common = { bundle: true, minify: true, logLevel: "warning", define: { __VERSION__: JSON.stringify(JSON.parse(readFileSync("package.json", "utf8")).version), __ICONS__: JSON.stringify(icons) } };
 await Promise.all([
   build({ ...common, entryPoints: ["gui/main.ts"], outfile: "dist/main.mjs", platform: "node", format: "esm", target: "node24", external: ["electron", "node-pty"], banner: { js: 'import { createRequire as makeRequire } from "node:module"; const require = makeRequire(import.meta.url);' } }),
   build({ ...common, entryPoints: ["gui/preload.ts"], outfile: "dist/preload.cjs", platform: "node", format: "cjs", external: ["electron"] }),

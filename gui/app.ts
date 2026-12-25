@@ -1,3 +1,4 @@
+import { icon } from "./icons.ts";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
@@ -74,6 +75,8 @@ type Tab = { path: string; model: monaco.editor.ITextModel; mtime: number | null
 let tabs: Tab[] = [];
 let active: Tab | null = null;
 let files: string[] = [];
+/** Pictures, programs and the like: shown, but not opened or read. */
+let others: string[] = [];
 let emptyFolders: string[] = [];
 let root = "";
 const isDirty = (t: Tab) => t.model.getAlternativeVersionId() !== t.saved;
@@ -85,6 +88,7 @@ function pushUnsaved(t: Tab) {
 }
 
 async function openFile(path: string) {
+  if (others.includes(path)) return toast(`${path.split("/").pop()} is not a text file, so it cannot be shown here.`);
   let t = tabs.find((x) => x.path === path);
   if (!t) {
     let file: { text: string; mtime: number | null };
@@ -134,7 +138,8 @@ function drawTabs() {
   $("tabs").replaceChildren(
     ...tabs.map((t) => {
       const box = el("div", `tab${t === active ? " active" : ""}`);
-      const name = el("button", "", t.path.split("/").pop());
+      const name = el("button");
+      name.append(icon(t.path), el("span", "", t.path.split("/").pop()));
       name.title = t.path;
       name.onclick = () => activate(t);
       box.onauxclick = (e) => void (e.button === 1 && closeTab(t));
@@ -371,7 +376,7 @@ async function finishCreate(c: NonNullable<typeof creating>) {
 function drawTree() {
   type Dir = { dirs: Map<string, Dir>; files: string[] };
   const top: Dir = { dirs: new Map(), files: [] };
-  for (const f of files) {
+  for (const f of [...files, ...others]) {
     const parts = f.split("/");
     let d = top;
     for (const p of parts.slice(0, -1)) {
@@ -392,7 +397,7 @@ function drawTree() {
     const open = expanded.has(path);
     const row = el("button", `row${dir ? " dir" : ""}${(dir ? path === selected : path === active?.path) ? " active" : ""}`);
     row.style.paddingLeft = `${10 + depth * 13}px`;
-    row.append(el("span", "icon", dir ? (open ? "▾" : "▸") : ""), el("span", "", label));
+    row.append(el("span", "icon", dir ? (open ? "▾" : "▸") : ""), icon(path, dir, open), el("span", "", label));
     row.setAttribute("role", "treeitem");
     if (dir) row.setAttribute("aria-expanded", String(open));
     row.onclick = () => {
@@ -636,6 +641,7 @@ async function attachFiles(list: File[], failed: string[] = []) {
 }
 
 async function attachFromTree(path: string) {
+  if (others.includes(path)) return toast("From this list you can add text, PDF and Office files. Use the paperclip to add a picture.");
   // An @mention ends at a space, so such paths are attached as a copy instead.
   if (/[\s:]/.test(path) && !/\.(pdf|docx|xlsx|pptx)$/i.test(path)) return attachFiles([new File([(await call("read", path)).text], path, { type: "text/plain" })]);
   input.value += `${input.value && !/\s$/.test(input.value) ? " " : ""}@${path} `;
@@ -1233,6 +1239,7 @@ bridge.onEvent((e: SessionEvent | TerminalEvent | { type: "opened"; root: string
       tabs = [];
       root = e.root;
       files = [];
+      others = [];
       emptyFolders = [];
       expanded.clear();
       selected = null;
@@ -1271,6 +1278,7 @@ bridge.onEvent((e: SessionEvent | TerminalEvent | { type: "opened"; root: string
       return drawStatus(e.status);
     case "files":
       files = e.files;
+      others = e.others;
       emptyFolders = e.emptyFolders;
       return drawTree();
     case "git":

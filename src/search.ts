@@ -9,26 +9,41 @@ import { embed, type EmbedTarget } from "./llm.ts";
 const exec = promisify(execFile);
 const SKIP_DIRS = new Set([".git", ".locode", "node_modules", "dist", "build", "target", "vendor", ".venv", "venv", "__pycache__", ".next", ".cache", "coverage", ".idea", ".DS_Store"]);
 const BINARY = /\.(png|jpe?g|gif|webp|ico|icns|zip|gz|tgz|xz|7z|dmg|gguf|safetensors|bin|exe|dylib|so|o|a|class|jar|wasm|woff2?|ttf|otf|mp[34]|mov|wav|sqlite|db|xls|doc|ppt|pyc|DS_Store)$/i;
+const HIDDEN = /\.(DS_Store|pyc)$/i;
 const NOISE = /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|poetry\.lock|uv\.lock|go\.sum)$|\.min\.(js|css)$|\.map$/;
 const MAX_FILES = 20000;
 const MAX_BYTES = 400_000;
 
+/** Files the model can read as text. */
 export async function listFiles(root: string): Promise<string[]> {
+  return (await listAll(root)).files;
+}
+
+/** Also returns the other ones, such as pictures and programs, which are only shown. */
+export async function listAll(root: string): Promise<{ files: string[]; others: string[] }> {
+  const all = await listPaths(root);
+  const split = (binary: boolean) => all.filter((f) => BINARY.test(f) === binary).slice(0, MAX_FILES);
+  return { files: split(false), others: split(true) };
+}
+
+async function listPaths(root: string): Promise<string[]> {
   try {
     const { stdout } = await exec("git", ["ls-files", "-co", "--exclude-standard", "-z"], { cwd: root, maxBuffer: 64 << 20 });
     const seen = [...new Set(stdout.split("\0"))].filter((f) => {
-      if (!f || BINARY.test(f)) return false;
+      if (!f || HIDDEN.test(f)) return false;
       try {
         return statSync(join(root, f)).isFile();
       } catch {
         return false;
       }
     });
-    return seen.sort().slice(0, MAX_FILES);
+    return seen.sort();
   } catch {}
   const out: string[] = [];
+  let binaries = 0;
+  const full = () => out.length - Math.min(binaries, MAX_FILES) >= MAX_FILES;
   const walk = (dir: string, depth: number) => {
-    if (out.length >= MAX_FILES || depth > 12) return;
+    if (full() || depth > 12) return;
     let entries;
     try {
       entries = readdirSync(join(root, dir), { withFileTypes: true });
@@ -36,10 +51,10 @@ export async function listFiles(root: string): Promise<string[]> {
       return;
     }
     for (const e of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-      if (out.length >= MAX_FILES) return;
+      if (full()) return;
       const rel = dir ? `${dir}/${e.name}` : e.name;
       if (e.isDirectory()) SKIP_DIRS.has(e.name) || walk(rel, depth + 1);
-      else if (e.isFile() && !BINARY.test(e.name)) out.push(rel);
+      else if (e.isFile() && !HIDDEN.test(e.name) && (!BINARY.test(e.name) || ++binaries <= MAX_FILES)) out.push(rel);
     }
   };
   walk("", 0);
