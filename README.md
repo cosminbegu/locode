@@ -18,6 +18,7 @@ A desktop code editor made for AI models that run on your own computer, through 
 - **For security work.** List the systems you may test, limit what commands can do (macOS), switch everything online off with one button, and export a report of what was done.
 - **Works on its own.** With **Unattended** on, the model plans, edits, runs commands and uses the browser until the task is done, without asking. Systems outside the scope you set for the project are refused. See [Run a task without the window](#run-a-task-without-the-window).
 - **Google Chrome for the model**, through the MCP server of [SeleniumBase](https://github.com/seleniumbase/SeleniumBase). It is on by default. The first time, locode downloads SeleniumBase and its own Python (about 180 MB on disk). It uses a fresh Chrome profile, so your own sign-ins are not in it. Switch it off in Settings under MCP servers.
+- **Checks for humans (CAPTCHAs)** on sites you own or may automate. The model can click the box of Cloudflare Turnstile, reCAPTCHA, hCaptcha and FriendlyCaptcha with SeleniumBase. locode then looks whether it was passed, tries up to three times, and tells you itself when it was not, because small models sometimes claim that it was. Picture puzzles are left for you to solve in the Chrome window. For DataDome, SeleniumBase moves your real mouse. That is untested here.
 - **Several terminals** with names you choose. Double-click a name to change it.
 - **Built-in browser** with several tabs, which you can also rename. Open it with the Browser button at the bottom. You and the model share the tabs: it can switch between them, open pages, read, click, type, choose options, go back and, with a vision model, look at a screenshot. It asks before it clicks or types, unless you change that in Settings.
 - **Picture viewer.** Click a picture in the file list to see it.
@@ -114,7 +115,7 @@ File icons are from [Material Icon Theme](https://github.com/material-extensions
 
 ## Run a task without the window
 
-This does one task without asking anything, prints what happens and ends with exit code 0, or 1 if something went wrong. It fits schedules and scripts. A model server must be running.
+This does one task without asking anything, prints what happens and ends with exit code 0, or 1 if something went wrong or a check for humans stopped it. It fits schedules and scripts. A model server must be running.
 
 ```sh
 # Mac app

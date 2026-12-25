@@ -49,6 +49,8 @@ export type ToolContext = {
 };
 
 export class ToolError extends Error {}
+/** Trying something else in the same place cannot help either. */
+export class DeadEnd extends ToolError {}
 
 const str = { type: "string" };
 const int = { type: "integer" };

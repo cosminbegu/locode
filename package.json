@@ -1,6 +1,6 @@
 {
   "name": "locode",
-  "version": "0.12.0",
+  "version": "0.12.1",
   "description": "Coding app for local models (llama.cpp and Ollama)",
   "license": "MIT",
   "repository": {

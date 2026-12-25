@@ -14,7 +14,7 @@ import { cleanCompletion, type CompletionInput, planCompletion } from "./complet
 import { cacheDir, type Config, configPath, type Role, saveConfig } from "./config.ts";
 import { formatDuration } from "./format.ts";
 import { type Change, Git, type GitView } from "./git.ts";
-import { patience, numbered, READ_PAGE, readPageSpec, CHROME, CHROME_HELP, chromeCommand, chromeInstalled, chromeKind, describeChrome, hasChrome, installChrome, SELENIUMBASE } from "./chrome.ts";
+import { type Captcha, CAPTCHAS, patience, numbered, READ_PAGE, readPageSpec, CHROME, CHROME_HELP, chromeCommand, chromeInstalled, chromeKind, describeChrome, hasChrome, installChrome, SELENIUMBASE } from "./chrome.ts";
 import { McpHub, parseServers, type ServerConfig, type ServerEntry, type ServerInfo } from "./mcp.ts";
 import { type Command, expandCommand, findPlugins, installPlugin, loadPlugins, type Plugin, projectCommands, readSkill, removePlugin } from "./plugins.ts";
 import { isDocument, readDocument } from "./documents.ts";
@@ -28,7 +28,7 @@ import { outsideScope, parseScope } from "./scope.ts";
 import { assertReachable, connect, isPrivate, network, serviceBackends } from "./services.ts";
 import { findGgufs, Servers } from "./servers.ts";
 import { type ConversationInfo, Conversations, googleDriveFolders, repair } from "./store.ts";
-import { type Approval, approvalKey, approvalText, clip, resolveInside, runShell, type ToolContext } from "./tools.ts";
+import { DeadEnd, type Approval, approvalKey, approvalText, clip, resolveInside, runShell, type ToolContext } from "./tools.ts";
 
 const PLAN_REQUEST = `
 
@@ -135,6 +135,8 @@ export class Session {
   /** Counts the answers of the model, and notes in which one the page in Chrome changed. */
   private step = 0;
   private pageChanged = -1;
+  /** The check for humans that stopped the model during this request. */
+  private blocked: { why: string; url: string } | null = null;
   private plugins: Plugin[] = [];
   private commands: Command[] = [];
   private projectServers = "";
@@ -725,7 +727,7 @@ export class Session {
       const skill = this.commands.find((c) => c.modelMayUse && c.name === args.name);
       return skill ? (async () => readSkill(skill, args.file ? String(args.file) : undefined))() : Promise.reject(new Error(`There is no skill named ${args.name}.`));
     }
-    if (name === READ_PAGE) return this.chromePage(signal, Number(args.part) || 1);
+    if (name === READ_PAGE) return this.stayOut(signal).then(() => this.chromePage(signal, Number(args.part) || 1));
     const at = this.hub.find(name);
     if (!at) return null;
     if (at.id === CHROME) return this.chrome(name, at.tool, args, signal);
@@ -753,6 +755,8 @@ export class Session {
       const verdict = await this.approve({ kind: "browser", action: tool === "run_javascript" ? `Run this on ${origin}:\n${args.expression}` : `${describeChrome(tool, given)} ${args.text ? JSON.stringify(args.text) : ""} on ${origin}`, origin, opens: kind === "opens", ...(tool === "run_javascript" ? { code: String(args.expression) } : {}) });
       if (!verdict.ok) throw new Error(`The user did not allow this.${verdict.reason ? ` They said: ${verdict.reason}` : ""}`);
     }
+    if (!["start_browser", "open_url", "manage_history", "manage_tabs", "close_browser"].includes(tool)) await this.stayOut(signal);
+    if (tool === "solve_captcha") return this.passCaptcha(name, signal);
     const tabs = tool === "click_element" ? await this.chromeTabs(signal) : 0;
     const act = () => this.hub.call(name, args, tool === "start_browser" ? AbortSignal.any([signal, AbortSignal.timeout(patience.start)]) : signal);
     const out = await act().catch(async (e) => {
@@ -765,7 +769,7 @@ export class Session {
     });
     // SeleniumBase reports its problems as ordinary text.
     if (/^Error( (in|starting|calling) |:)/.test(out)) throw new Error(out.replace(/^Error:? ?/, ""));
-    if ((tool === "start_browser" && !args.url) || !["start_browser", "open_url", "click_element", "type_text", "select_option", "solve_captcha", "manage_history", "manage_tabs"].includes(tool)) return out;
+    if ((tool === "start_browser" && !args.url) || !["start_browser", "open_url", "click_element", "type_text", "select_option", "manage_history", "manage_tabs"].includes(tool)) return out;
     if (tool !== "type_text" && tool !== "select_option") this.pageChanged = this.step;
     let moved = "";
     if (tool === "click_element") {
@@ -779,6 +783,81 @@ export class Session {
     return `${out.replace(/\[data-locode-id="(\d+)"\]/g, "$1")}${moved}\n\n${view}`;
   }
 
+  /** SeleniumBase only says that it tried. This looks whether it worked, and tries again if nothing happened. */
+  private async passCaptcha(name: string, signal: AbortSignal): Promise<string> {
+    const look = async (): Promise<Captcha[]> => {
+      // While the page changes, it cannot be read for a moment.
+      for (let i = 0; ; i++) {
+        signal.throwIfAborted();
+        try {
+          return JSON.parse(await this.chromeJs(CAPTCHAS, signal));
+        } catch (e) {
+          if (i >= 20) throw e;
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      }
+    };
+    const open = (all: Captcha[]) => all.find((c) => !c.solved);
+    const view = () => this.chromePage(signal).catch((e) => `The page could not be read: ${(e as Error).message}`);
+    const first = await look();
+    if (!first.length) return `There is no known check for humans on this page, so nothing was done.\n\n${await view()}`;
+    if (!open(first)) return `The check for humans is passed already.\n\n${await view()}`;
+    const kind = open(first)!.kind;
+    // The slider of DataDome is dragged with the real mouse, so it is not repeated.
+    const most = kind === "DataDome" ? 1 : 3;
+    let now = open(first);
+    let tries = 0;
+    let problem = "";
+    while (now && !now.puzzle && tries < most) {
+      tries++;
+      const out = await this.hub.call(name, {}, signal);
+      problem = /^Error/.test(out) ? ` SeleniumBase reported: ${out.slice(0, 300)}` : "";
+      const until = Date.now() + patience.captcha;
+      do {
+        await new Promise((r) => setTimeout(r, 400));
+        now = open(await look());
+      } while (now && !now.puzzle && Date.now() < until);
+    }
+    this.pageChanged = this.step;
+    if (!now) this.blocked = null;
+    if (!now) return `Passed the check for humans (${kind}) on try ${tries}.\n\n${await view()}`;
+    const why = now.puzzle ? `${now.kind} shows a puzzle that only a person can solve` : `${now.kind} was not passed after ${tries} ${tries === 1 ? "try" : "tries"}`;
+    this.blocked = { why, url: await this.chromeJs("location.href", signal).catch(() => "") };
+    throw new Error(`Not passed: ${why}.${problem} ${this.allowAll ? "Go on without this page if you can. Otherwise stop, and report that the task is blocked by this check." : "Stop here, and ask the user to solve it in the Chrome window and then tell you to go on."}`);
+  }
+
+  /** Keeps the model from trying its luck on a page where it was stopped, until it leaves or the user solves the check. */
+  private async stayOut(signal: AbortSignal) {
+    if (!this.blocked) return;
+    const now = await this.captchaNow(signal).catch(() => null);
+    if (now?.passed) this.blocked = null;
+    if (!now || now.passed || now.url !== this.blocked?.url) return;
+    throw new DeadEnd(`This page stays blocked, because ${this.blocked.why}. It is NOT passed. Nothing else works on this page. Open another page if that helps the task. Otherwise finish now, and report that the check for humans was not passed.`);
+  }
+
+  private async captchaNow(signal: AbortSignal) {
+    const all: Captcha[] = JSON.parse(await this.chromeJs(CAPTCHAS, signal));
+    const url = await this.chromeJs("location.href", signal);
+    return { url, passed: url === this.blocked?.url && all.every((c) => c.solved) };
+  }
+
+  /** Small models like to report success, so locode looks for itself at the end. */
+  private async reportBlocked() {
+    const b = this.blocked;
+    if (!b) return;
+    // The user may have solved it in the window meanwhile.
+    const now = await this.captchaNow(AbortSignal.timeout(5000)).catch(() => null);
+    this.blocked = null;
+    if (now?.passed) return;
+    this.add("error", `Blocked by a check for humans: ${b.why}. locode looked at the page itself, so this holds even if the answer above says otherwise.${this.once ? "" : " If Chrome is still open, you can solve it there and then ask the model to go on."}`);
+  }
+
+  private async chromeJs(expression: string, signal: AbortSignal): Promise<string> {
+    const out = await this.hub.call(this.hub.named(CHROME, "run_javascript"), { expression }, signal);
+    if (/^Error in /.test(out)) throw new Error(out.replace(/^Error in /, ""));
+    return out;
+  }
+
   private async chromeTabs(signal: AbortSignal): Promise<number> {
     const list = await this.hub.call(this.hub.named(CHROME, "manage_tabs"), { action: "list_tabs" }, signal).catch(() => "");
     return list.match(/"index":/g)?.length ?? 0;
@@ -786,16 +865,18 @@ export class Session {
 
   /** What the page in Chrome shows now, or only its fields and buttons. */
   private async chromePage(signal: AbortSignal, part = 1, brief = false): Promise<string> {
-    const js = async (expression: string) => {
-      const out = await this.hub.call(this.hub.named(CHROME, "run_javascript"), { expression }, signal);
-      if (/^Error in /.test(out)) throw new Error(out.replace(/^Error in /, ""));
-      return out;
-    };
+    const js = (expression: string) => this.chromeJs(expression, signal);
     await new Promise((r) => setTimeout(r, 400));
     for (let i = 0; i < 80 && !/complete/.test(await js("document.readyState").catch(() => "")); i++) await new Promise((r) => setTimeout(r, 100));
     signal.throwIfAborted();
     const page = JSON.parse(await js(`JSON.stringify(${SNAPSHOT})`)) as Page;
-    return brief ? `Elements:\n${page.items.join("\n")}` : pageView(page, part, READ_PAGE);
+    return brief ? `Elements:\n${page.items.join("\n")}` : pageView(page, part, READ_PAGE) + (await this.captchaNote(signal));
+  }
+
+  private async captchaNote(signal: AbortSignal): Promise<string> {
+    const all: Captcha[] = await this.chromeJs(CAPTCHAS, signal).then(JSON.parse).catch(() => []);
+    const c = all.find((x) => !x.solved);
+    return !c ? "" : c.puzzle ? `\n\nThis page has a check for humans (${c.kind}) that is NOT passed. It shows a puzzle that only a person can solve.` : `\n\nThis page has a check for humans (${c.kind}) that is not passed yet.`;
   }
 
   private useBackend(b: Backend) {
@@ -1291,6 +1372,7 @@ export class Session {
     }
     this.save();
     this.browser.follow();
+    this.blocked = null;
     const edits: (typeof this.undoSteps)[number] = new Map();
     let reply: Entry | null = null;
     let tool: Entry | null = null;
@@ -1426,6 +1508,7 @@ export class Session {
         this.configure(this.agent);
       }
     }
+    await this.reportBlocked();
     this.add("notice", `Worked for ${formatDuration(this.worked())}`);
     if (edits.size) this.undoSteps.push(edits);
     await this.finish();

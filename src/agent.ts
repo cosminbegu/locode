@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { type Backend, chat, type ChatResult, type Message, type ToolCall, type ToolSpec } from "./llm.ts";
-import { clip, runTool, TOOL_SPECS, type ToolContext, ToolError } from "./tools.ts";
+import { DeadEnd, clip, runTool, TOOL_SPECS, type ToolContext, ToolError } from "./tools.ts";
 
 export type AgentEvents = {
   onText(t: string): void;
@@ -253,7 +253,7 @@ export class Agent {
       signal.throwIfAborted();
       const mustStop = step >= this.maxSteps * (this.unattended ? 10 : 1) || stuck >= 3;
       if (mustStop) {
-        const why = stuck >= 3 ? "you are repeating the same actions" : "the step limit was reached";
+        const why = stuck >= 3 ? "you are making no progress" : "the step limit was reached";
         ev.onNotice(`Stopping: ${why.replace("you are", "the model was")}.`);
         this.messages.push({ role: "user", synthetic: true, content: `Stop using tools now because ${why}. Say what is done, what is not, and what blocked you.` });
       }
@@ -302,6 +302,7 @@ export class Agent {
           } catch (e) {
             signal.throwIfAborted();
             ok = false;
+            if (e instanceof DeadEnd) stuck++;
             result = `Error: ${(e as Error).message}`;
           }
           const message: Message = { role: "tool", content: result, toolCallId: call.id, toolName: call.name };

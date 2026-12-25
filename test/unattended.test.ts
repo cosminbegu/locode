@@ -24,18 +24,26 @@ const { appendFileSync, existsSync } = await import("node:fs");
 const s = new Server({ name: "x", version: "1" }, { capabilities: { tools: {} } });
 let url = "";
 let tabs = 1;
+let tried = 0;
+const captcha = (u) => {
+  const m = u.match(/captcha-(\\w+)/)?.[1];
+  if (!m) return [];
+  return [{ kind: "Test", solved: tried >= { first: 1, second: 2, puzzle: 9, never: 99 }[m], puzzle: m === "puzzle" && tried > 0 }];
+};
 const props = { action: { type: "string" }, url: { anyOf: [{ type: "string" }, { type: "null" }], default: null }, selector: { type: "string", title: "Selector" }, expression: { type: "string" } };
-s.setRequestHandler(t.ListToolsRequestSchema, () => ({ tools: ["start_browser", "get_page_info", "get_content", "click_element", "run_javascript", "manage_tabs"].map((name) => ({ name, description: "Does " + name + "\\nwell.\\n\\n" + "Long manual. ".repeat(90), inputSchema: { type: "object", properties: props } })) }));
+s.setRequestHandler(t.ListToolsRequestSchema, () => ({ tools: ["start_browser", "get_page_info", "get_content", "click_element", "run_javascript", "manage_tabs", "solve_captcha"].map((name) => ({ name, description: "Does " + name + "\\nwell.\\n\\n" + "Long manual. ".repeat(90), inputSchema: { type: "object", properties: props } })) }));
 s.setRequestHandler(t.CallToolRequestSchema, async ({ params: { name, arguments: a } }) => {
   if (/hang/.test(a.url) && !existsSync(${JSON.stringify(log)} + ".hung")) {
     appendFileSync(${JSON.stringify(log)} + ".hung", "");
     await new Promise(() => {});
   }
   if (a.url) url = a.url;
+  if (a.url) tried = 0;
+  if (name === "solve_captcha") tried++;
   if (a.selector === "#popup") tabs++;
   if (a.action === "switch_to_newest_tab") url = "https://popup.test/";
   if (a.action === "list_tabs") return { content: Array.from({ length: tabs }, (_, index) => ({ type: "text", text: JSON.stringify({ index }) })) };
-  const text = name === "run_javascript" ? (/readyState/.test(a.expression) ? "complete" : JSON.stringify({ title: "Shop", url, text: "Welcome", items: ['[1] input "Name"'] })) : name === "get_page_info" ? JSON.stringify({ url }) : name === "click_element" && a.selector === "#no" ? "Error in click_element: Exception - not found" : name + " " + JSON.stringify(a);
+  const text = name === "run_javascript" ? (/readyState/.test(a.expression) ? "complete" : a.expression === "location.href" ? url : /cf-turnstile-response/.test(a.expression) ? JSON.stringify(captcha(url)) : JSON.stringify({ title: "Shop", url, text: "Welcome", items: ['[1] input "Name"'] })) : name === "get_page_info" ? JSON.stringify({ url }) : name === "click_element" && a.selector === "#no" ? "Error in click_element: Exception - not found" : name + " " + JSON.stringify(a);
   return { content: [{ type: "text", text }] };
 });
 process.stdin.on("end", () => { appendFileSync(${JSON.stringify(log)}, "closed"); process.exit(); });
@@ -72,7 +80,7 @@ test("Chrome is there by default, short on context, and ends properly", async ()
     assert.equal(asked, 0);
     const tools = requests[0].tools.map((t: any) => t.function).filter((f: any) => f.name.startsWith("mcp__Chrome__"));
     assert.equal(tools.shift().name, "mcp__Chrome__read_page");
-    assert.equal(tools.length, 6);
+    assert.equal(tools.length, 7);
     assert.equal(tools[0].description, "Does start_browser well.");
     assert.deepEqual(tools[0].parameters.properties.url, { type: "string" });
     assert.match(requests[0].messages[0].content, /Start with start_browser/);
@@ -94,6 +102,34 @@ test("Chrome is there by default, short on context, and ends properly", async ()
     assert.deepEqual(next.entries().filter((e) => e.kind === "tool").map((e) => e.state), ["ok", "ok", "failed", "ok", "ok"]);
     assert.match(next.requests.at(-1).messages.at(-1).content, /new tab[\s\S]*https:\/\/popup\.test/);
     next.s.close();
+    patience.captcha = 500;
+    const pages = ["first", "second", "puzzle", "never", "none"].flatMap((n) => [chrome("start_browser", { url: `http://${n === "none" ? "plain" : `captcha-${n}`}.test` }), chrome("solve_captcha", {})]);
+    const human = await open([...pages, { content: "ok" }]);
+    await human.s.chromeReady();
+    human.s.setAllowAll(true);
+    await human.s.send("go", null);
+    const said = human.requests.at(-1).messages.filter((m: any) => m.role === "tool").map((m: any) => m.content);
+    assert.match(said[0], /check for humans \(Test\) that is not passed yet/);
+    assert.match(said[1], /^Passed the check for humans \(Test\) on try 1/);
+    assert.match(said[3], /on try 2/);
+    assert.match(said[5], /^Error: Not passed: Test shows a puzzle[\s\S]*report that the task is blocked/);
+    assert.match(said[7], /^Error: Not passed: Test was not passed after 3 tries/);
+    assert.match(said[9], /no known check for humans/);
+    const verdicts = (x: typeof human) => x.entries().filter((e) => e.kind === "error" && /^Blocked by a check/.test(e.text)).length;
+    assert.equal(verdicts(human), 1);
+    human.s.close();
+    // The model claims success, or goes on searching for it. Passing it later clears the verdict.
+    const liar = await open([chrome("start_browser", { url: "http://captcha-puzzle.test" }), chrome("solve_captcha", {}), chrome("get_content", {}), chrome("click_element", { selector: "#submit" }), chrome("read_page", {}), { content: "It was passed." }, { content: "Hello." }, chrome("solve_captcha", {}), chrome("start_browser", { url: "http://captcha-first.test" }), chrome("solve_captcha", {}), { content: "Passed." }]);
+    await liar.s.chromeReady();
+    await liar.s.send("go", null);
+    assert.match(liar.requests[3].messages.at(-1).content, /^Error: This page stays blocked.*NOT passed/);
+    assert.match(liar.requests[5].messages.at(-1).content, /Stop using tools now because you are making no progress/);
+    assert.equal(liar.entries().filter((e) => e.kind === "tool" && e.state === "failed").length, 4);
+    assert.equal(verdicts(liar), 1);
+    await liar.s.send("hi", null);
+    await liar.s.send("and now", null);
+    assert.equal(verdicts(liar), 1);
+    liar.s.close();
     patience.start = 1500;
     const slow = await open([chrome("start_browser", { url: "http://hang.test" }), { content: "ok" }]);
     await slow.s.chromeReady();
@@ -104,7 +140,7 @@ test("Chrome is there by default, short on context, and ends properly", async ()
     s.switchServer("chrome", false);
     assert.equal(s.extensions().servers[0].state, "off");
     await new Promise((r) => setTimeout(r, 400));
-    assert.match(readFileSync(log, "utf8"), /^(closed){3}$/);
+    assert.match(readFileSync(log, "utf8"), /^(closed){5}$/);
     s.switchServer("chrome", true);
     s.setOffline(true);
     assert.equal(s.extensions().servers[0].state, "off");
