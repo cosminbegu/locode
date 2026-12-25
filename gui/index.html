@@ -117,7 +117,7 @@
         </form>
       </section>
     </main>
-    <footer id="status"><button id="terminalButton">Terminal</button><button id="browserButton" title="Open the browser">Browser</button><button id="gitButton" title="Changes and checkpoints"></button><span id="where"></span><span id="info"></span><span id="online" title="Your messages and the files the model reads are sent to this service"></span><span id="cost" title="What online models used in this conversation. An estimate from the prices in Model profiles"></span><button id="offline" aria-pressed="false"></button><button id="context" title="Summarize the conversation to free up context"></button><button id="update" hidden></button><span id="release"></span></footer>
+    <footer id="status"><button id="terminalButton">Terminal</button><button id="browserButton" title="Open the browser">Browser</button><button id="tasksButton" title="Web tasks and scheduled tasks">Tasks</button><button id="gitButton" title="Changes and checkpoints"></button><span id="where"></span><span id="info"></span><span id="online" title="Your messages and the files the model reads are sent to this service"></span><span id="cost" title="What online models used in this conversation. An estimate from the prices in Model profiles"></span><button id="offline" aria-pressed="false"></button><button id="context" title="Summarize the conversation to free up context"></button><button id="update" hidden></button><span id="release"></span></footer>
     <section id="settings" class="sheet" aria-label="Settings" hidden>
       <div class="page">
         <header><h1>Settings</h1><button id="closeSettings">Done</button></header>
@@ -227,6 +227,37 @@
           <label for="setModels">Folders with .gguf models, one per line</label><textarea id="setModels" rows="2" spellcheck="false"></textarea>
         </div>
         <div class="actions"><button id="checkUpdate" type="button">Check for a new version now</button></div>
+      </div>
+    </section>
+    <section id="tasks" class="sheet" aria-label="Tasks" hidden>
+      <div class="page">
+        <header><h1>Tasks</h1><button id="closeTasks">Done</button></header>
+        <h2>Web tasks</h2>
+        <p>After the model has done something in Chrome, you can save the steps. A saved task runs without a model, so it is fast and does the same every time. If a website changes and a step fails, the model can repair it.</p>
+        <form id="saveWeb" class="findrow"><input id="webName" aria-label="Name of the web task" placeholder="Name, such as morning prices" maxlength="60" spellcheck="false" /><button id="saveWebButton">Save last steps</button></form>
+        <p id="webAbout" class="hint"></p>
+        <div id="webList" class="list"></div>
+        <h2>Sign-ins in Chrome</h2>
+        <p>Normally Chrome starts empty every time. With saved sign-ins, it keeps the accounts you signed in to for this project. The model can then act in these accounts, so sign in only where you want that.</p>
+        <label class="check"><input id="signIns" type="checkbox" /> Keep sign-ins for this project</label>
+        <div id="signInActions" class="actions"><button id="openSignIn">Open Chrome to sign in</button><button id="forgetSignIns">Forget sign-ins</button></div>
+        <h2>Schedules</h2>
+        <p>These run unattended in the project that is open now. The model may then change files and run commands without asking, except for systems outside the project's scope. While locode is closed nothing runs, and a missed run is made up for once when you open it.</p>
+        <form id="scheduleForm">
+          <div class="findrow"><select id="scheduleKind" aria-label="What to run"><option value="task">The model does this</option><option value="web">Saved web task</option></select><input id="scheduleWhat" aria-label="What the model should do" placeholder="Check the prices on example.com and add them to prices.csv" /><select id="scheduleWeb" aria-label="Web task" hidden></select></div>
+          <div class="findrow">
+            <select id="scheduleWhen" aria-label="When"><option value="daily">Every day</option><option value="work">Monday to Friday</option><option value="days">On certain days</option><option value="every">Again and again</option></select>
+            <span id="scheduleDays" class="days" hidden></span>
+            <label id="scheduleAt" class="check">at <input id="scheduleTime" type="time" value="08:00" /></label>
+            <label id="scheduleEvery" class="check" hidden>every <input id="scheduleMinutes" type="number" min="5" max="10080" value="60" /> minutes</label>
+            <button class="primary">Add schedule</button>
+          </div>
+        </form>
+        <div id="scheduleList" class="list"></div>
+        <label class="check"><input id="background" type="checkbox" /> Keep running in the background for schedules when I close the window</label>
+        <h2>Past runs</h2>
+        <div class="actions"><button id="clearRuns">Clear list</button></div>
+        <div id="runList"></div>
       </div>
     </section>
     <section id="find" class="sheet" aria-label="Search in project" hidden>

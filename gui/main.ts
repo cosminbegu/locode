@@ -1,19 +1,20 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { existsSync, type FSWatcher, readFileSync, realpathSync, watch, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, parse, resolve } from "node:path";
-import { app, BrowserWindow, dialog, ipcMain, Menu, type MenuItemConstructorOptions, net, protocol, shell, Notification, powerSaveBlocker } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, type MenuItemConstructorOptions, net, protocol, shell, nativeImage, Notification, powerSaveBlocker, Tray } from "electron";
 import { network } from "../src/services.ts";
 import { readDocument } from "../src/documents.ts";
 import { formatDuration } from "../src/format.ts";
 import { findUpdate } from "../src/updates.ts";
 import { pathToFileURL } from "node:url";
-import { loadConfig } from "../src/config.ts";
+import { loadConfig, saveConfig } from "../src/config.ts";
+import { type Run, Scheduler, type Start } from "../src/schedules.ts";
 import { resolveInside } from "../src/tools.ts";
 import { parseServers, splitCommand } from "../src/mcp.ts";
 import { runCommand } from "../src/run.ts";
 import { Session, type Status } from "../src/session.ts";
-import { runTask } from "../src/unattended.ts";
+import { printed, runTask } from "../src/unattended.ts";
 import { Panes } from "./browser.ts";
 import { type TerminalId, Terminals } from "./terminal.ts";
 
@@ -38,6 +39,61 @@ async function loadShellPath() {
   );
   const path = out.match(/<<(.+)>>/)?.[1];
   if (path) process.env.PATH = path;
+}
+
+/** Runs a task in its own process, so that it does not depend on the window or the open project. */
+const startJob: Start = ({ kind, what, root }, onOutput) => {
+  let output = "";
+  const child = spawn(process.execPath, [join(here, "job.mjs"), kind === "web" ? "web" : "run", what, root], { cwd: root, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }, stdio: ["ignore", "pipe", "pipe", "ipc"], windowsHide: true });
+  const add = (d: Buffer) => onOutput((output = (output + d).slice(-60_000)));
+  child.stdout!.on("data", add);
+  child.stderr!.on("data", add);
+  const done = new Promise<{ ok: boolean; output: string }>((r) => {
+    child.on("error", (e) => r({ ok: false, output: e.message }));
+    child.on("close", (code) => r({ ok: code === 0, output: output.trim() }));
+  });
+  return {
+    done,
+    // Closing the line asks the task to end by itself, so that it can close Chrome and its model.
+    stop: () => {
+      if (child.connected) child.disconnect();
+      setTimeout(() => child.exitCode === null && child.kill("SIGKILL"), 10_000).unref();
+    },
+  };
+};
+const tell = (title: string, body: string) => {
+  if (win?.isFocused() || !loadConfig().notify || !Notification.isSupported()) return;
+  const n = new Notification({ title, body });
+  n.on("click", () => void showWindow());
+  n.show();
+};
+let quitting = false;
+let tray: Tray | null = null;
+const scheduler = new Scheduler(
+  startJob,
+  () => win && !win.isDestroyed() && win.webContents.send("event", { type: "tasks" }),
+  (r: Run) => {
+    if (!quitting) tell(`locode: ${r.root.split(/[\\/]/).pop()}`, `${r.state === "ok" ? "Finished" : r.state === "stopped" ? "Stopped" : "Failed"}: ${r.what.slice(0, 120)}`);
+    if (!win && !scheduler.active) app.quit();
+  },
+);
+async function showWindow() {
+  tray?.destroy();
+  tray = null;
+  if (!win) return createWindow();
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+}
+/** Without a window, this shows that locode is still there, and lets the user end it. */
+async function stayInBackground() {
+  if (tray) return;
+  const icon = await app.getFileIcon(process.execPath, { size: "small" }).catch(() => nativeImage.createEmpty());
+  if (win || tray) return;
+  tray = new Tray(icon.resize({ width: 16, height: 16 }));
+  tray.setToolTip("locode is waiting for scheduled tasks");
+  tray.setContextMenu(Menu.buildFromTemplate([{ label: "Open locode", click: () => void showWindow() }, { type: "separator" }, { label: "Quit", click: () => app.quit() }]));
+  tray.on("double-click", () => void showWindow());
 }
 
 let working = "";
@@ -152,7 +208,7 @@ function buildMenu() {
         submenu: [cmd("Changes and Checkpoints", "CmdOrCtrl+Shift+G", "git"), cmd("Toggle File Tree", "CmdOrCtrl+B", "toggleTree"), cmd("Swap Files and Chat Sides", undefined, "swapSides"), cmd("Search in Project", "CmdOrCtrl+Shift+F", "find"), cmd("Browser", "CmdOrCtrl+Shift+B", "browser"), cmd("New Browser Tab", "CmdOrCtrl+T", "newBrowserTab"), cmd("Quick Edit", "CmdOrCtrl+K", "quickEdit"), cmd("Focus Chat", "CmdOrCtrl+L", "focusChat"), cmd("Ask About Selection", "CmdOrCtrl+Shift+L", "askSelection"), sepr, { role: "zoomIn" }, { role: "zoomOut" }, { role: "resetZoom" }, sepr, { role: "togglefullscreen" }, { role: "toggleDevTools" }],
       },
       { label: "Run", submenu: [cmd("Run File", "F5", "runFile"), cmd("Stop Run", "Shift+F5", "stopRun"), sepr, cmd("Toggle Terminal", "Ctrl+`", "toggleTerminal"), cmd("New Terminal", "Ctrl+Shift+`", "newTerminal")] },
-      { label: "Chat", submenu: [cmd("New Chat", "CmdOrCtrl+Shift+N", "newChat"), cmd("Conversation History…", "CmdOrCtrl+Shift+H", "history"), cmd("Compact Conversation", undefined, "compact"), cmd("Compare Models…", "CmdOrCtrl+Shift+M", "compare"), sepr, cmd("Undo Last Changes", undefined, "undoTurn"), cmd("Stop", undefined, "stop")] },
+      { label: "Chat", submenu: [cmd("Tasks…", "CmdOrCtrl+Shift+T", "tasks"), cmd("New Chat", "CmdOrCtrl+Shift+N", "newChat"), cmd("Conversation History…", "CmdOrCtrl+Shift+H", "history"), cmd("Compact Conversation", undefined, "compact"), cmd("Compare Models…", "CmdOrCtrl+Shift+M", "compare"), sepr, cmd("Undo Last Changes", undefined, "undoTurn"), cmd("Stop", undefined, "stop")] },
       { role: "windowMenu" },
       ...(mac ? [] : [{ label: "Help", submenu: [{ role: "about" }] } as MenuItemConstructorOptions]),
     ]),
@@ -303,6 +359,23 @@ const handlers: Record<string, (...args: any[]) => unknown> = {
   models: () => need().models(),
   useModel: (id) => void need().useModel(String(id)),
   setup: () => void need().setup(),
+  tasksView: () => ({ root: need().root, web: need().webView(), ...scheduler.view(), background: loadConfig().background, signIns: need().settings().project }),
+  saveWeb: (name) => need().saveWebTask(String(name).trim()),
+  runWeb: (name) => void need().runWebTask(String(name)).catch((e) => win?.webContents.send("event", { type: "problem", text: (e as Error).message })),
+  repairWeb: (name) => need().repairWebTask(String(name)),
+  deleteWeb: (name) => {
+    if (scheduler.view().schedules.some((s) => s.root === need().root && s.kind === "web" && s.what === name)) throw new Error("A schedule uses this web task. Delete the schedule first.");
+    need().deleteWebTask(String(name));
+  },
+  putSchedule: (s) => scheduler.put({ root: need().root, kind: String(s.kind), what: String(s.what), when: s.when }),
+  switchSchedule: (id, on) => scheduler.switch(String(id), on === true),
+  removeSchedule: (id) => scheduler.remove(String(id)),
+  runSchedule: (id) => scheduler.runNow(String(id)),
+  stopRun: () => scheduler.stop(),
+  clearRuns: () => scheduler.clear(),
+  background: (on) => saveConfig({ background: on === true }),
+  openSignIn: () => need().openSignIn(),
+  forgetSignIns: () => need().forgetSignIns(),
 };
 
 async function createWindow() {
@@ -353,13 +426,13 @@ if (taskAt > 0) {
     let code = 1;
     if (!task?.trim() || !existsSync(dir)) console.error('Usage: locode --run "task" folder');
     else code = await runTask(realpathSync(dir), task, (l) => console.log(l), (stop) => process.on("SIGINT", stop).on("SIGTERM", stop)).catch((e) => (console.error((e as Error).message), 1));
+    await printed();
     app.exit(code);
   });
 } else if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on("second-instance", () => {
-    if (win?.isMinimized()) win.restore();
-    win?.focus();
+    void showWindow();
   });
   void app.whenReady().then(async () => {
     const ui = join(here, "ui");
@@ -381,6 +454,8 @@ else {
     buildMenu();
     await loadShellPath();
     await createWindow();
+    scheduler.watch();
+    app.on("activate", () => void showWindow());
     const look = async () => {
       if (!loadConfig().checkUpdates || network.offline) return;
       const update = await findUpdate(app.getVersion()).catch(() => null);
@@ -389,8 +464,13 @@ else {
     setTimeout(look, 5000);
     setInterval(look, 24 * 3600_000);
   });
-  app.on("window-all-closed", () => app.quit());
+  app.on("before-quit", () => (quitting = true));
+  app.on("window-all-closed", () => {
+    if (!quitting && scheduler.active && loadConfig().background) void stayInBackground();
+    else app.quit();
+  });
   app.on("will-quit", () => {
+    scheduler.close();
     session?.close();
     terminals?.close();
   });

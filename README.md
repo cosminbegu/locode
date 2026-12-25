@@ -20,7 +20,11 @@ A desktop code editor made for AI models that run on your own computer, through 
 - **Google Chrome for the model**, through the MCP server of [SeleniumBase](https://github.com/seleniumbase/SeleniumBase). It is on by default. The first time, locode downloads SeleniumBase and its own Python (about 180 MB on disk). It uses a fresh Chrome profile, so your own sign-ins are not in it. Switch it off in Settings under MCP servers.
 - **Checks for humans (CAPTCHAs)** on sites you own or may automate. The model can click the box of Cloudflare Turnstile, reCAPTCHA, hCaptcha and FriendlyCaptcha with SeleniumBase. locode then looks whether it was passed, tries up to three times, and tells you itself when it was not, because small models sometimes claim that it was. Picture puzzles are left for you to solve in the Chrome window. For DataDome, SeleniumBase moves your real mouse. That is untested here.
 - **Several terminals** with names you choose. Double-click a name to change it.
-- **Built-in browser** with several tabs, which you can also rename. Open it with the Browser button at the bottom. You and the model share the tabs: it can switch between them, open pages, read, click, type, choose options, go back and, with a vision model, look at a screenshot. It asks before it clicks or types, unless you change that in Settings.
+- **Built-in browser** with several tabs, which you can also rename. Open it with the Browser button at the bottom. You and the model share the tabs: it can switch between them, open pages, read, click, type, choose options, go back and, with a vision model, look at a screenshot. It does this without asking. You can change that in Settings.
+- **Proof of results.** locode records what the model really did: changed files, commands and their results, and websites. If the answer claims something else, such as a file that does not exist or tests that never ran, the model has to check again. What stays unproven is marked in red. This finds clear cases in English answers. It does not prove that everything else is right.
+- **Web tasks.** Save the steps the model took in Chrome, and repeat them without a model. A saved task always takes the same steps, so it does not choose again, for example when another product becomes the cheapest. If a page changes and a step fails, choose Repair and the model corrects the script.
+- **Schedules.** Let the model or a saved web task run at set times. The Tasks page shows what each run did.
+- **Saved sign-ins for Chrome**, separate for each project and off by default. You sign in yourself in an ordinary Chrome window.
 - **Picture viewer.** Click a picture in the file list to see it.
 - **Quick edit.** Select lines, press Cmd+K (Ctrl+K on Windows), say what to change, then keep or undo the result.
 - **Search and replace** in the whole project, with a checkpoint before anything is replaced.
@@ -125,3 +129,16 @@ bin/locode run "Update the prices in prices.csv from our shop" ~/my-project
 ```
 
 On Windows, start `locode.exe` with the same `--run "task" folder`. The conversation is saved in the project, so you can read it later in the window.
+
+The program ends with exit code 1 if the task failed, was blocked, or claimed something that locode could not confirm.
+
+## Web tasks and schedules
+
+Open **Tasks** at the bottom of the window.
+
+- Web tasks are Python scripts in `.locode/web` in your project. You can read and change them. Run one from the source code with `bin/locode web "name" folder`.
+- Passwords that the model typed are not written into the script. They are kept unencrypted in `~/.config/locode/web-secrets.json`, which only your user can read. Saved sign-ins are the better choice where they work.
+- Running a web task again really does everything again, including orders. locode never repeats one by itself, except on a schedule that you set.
+- Schedules run while locode is open. With "Keep running in the background" it stays active after you close the window: in the menu bar on a Mac, or next to the clock on Windows. A missed run is made up for once. locode does not start by itself when you sign in to your computer.
+- If no model is running, a scheduled task starts the local model you last started from that project.
+- Saved sign-ins are kept in `~/.config/locode/chrome`. Anyone who can read that folder can use those accounts.

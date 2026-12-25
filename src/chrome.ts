@@ -1,10 +1,10 @@
-import { execFile } from "node:child_process";
+import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { CHROMES } from "./browser.ts";
-import { cacheDir } from "./config.ts";
+import { cacheDir, configPath } from "./config.ts";
 import { assertReachable } from "./services.ts";
 
 /** Google Chrome for the model, driven by the MCP server of SeleniumBase. locode installs it with its own Python, apart from any other. */
@@ -25,6 +25,65 @@ const run = promisify(execFile);
 const home = () => join(cacheDir(), "seleniumbase");
 const wanted = `${SELENIUMBASE} ${NEWEST}`;
 export const chromeCommand = () => join(home(), "bin", windows ? "seleniumbase-mcp.exe" : "seleniumbase-mcp");
+
+/** The Python that locode installed for SeleniumBase. */
+export const chromePython = () => join(home(), "tools", "seleniumbase", ...(windows ? ["Scripts", "python.exe"] : ["bin", "python"]));
+
+/** The server of SeleniumBase cannot keep a profile, so locode starts it with one. */
+const LAUNCHER = `import os
+from seleniumbase import sb_cdp
+
+real = sb_cdp.Chrome
+
+
+def chrome(url=None, **options):
+    options.pop("incognito", None)
+    options.pop("guest", None)
+    options["user_data_dir"] = os.environ["LOCODE_PROFILE"]
+    return real(url, **options)
+
+
+sb_cdp.Chrome = chrome
+
+from mcp_servers.server import main
+
+main()
+`;
+export function chromeWithProfile(profile: string) {
+  const file = join(cacheDir(), "chrome-profile.py");
+  writeFileSync(file, LAUNCHER, { mode: 0o600 });
+  return { command: chromePython(), args: [file], env: { LOCODE_PROFILE: profile } };
+}
+
+/** Sign-ins are secrets, so they stay with the settings and never in the project. */
+export const profileFor = (root: string) => join(dirname(configPath), "chrome", `${basename(root).replace(/[^\w-]/g, "_").slice(0, 30)}-${createHash("sha256").update(root).digest("hex").slice(0, 12)}`);
+
+/** Chrome keeps the id of its process in the profile. Windows has no such file. */
+export function profileInUse(profile: string): boolean {
+  try {
+    const pid = Number(readlinkSync(join(profile, "SingletonLock")).split("-").pop());
+    return pid > 0 && process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+}
+
+/** An ordinary Chrome window, because many sites refuse sign-ins in one that a program controls. */
+export function openToSignIn(profile: string): ChildProcess {
+  const chrome = CHROMES.find((c) => /chrome/i.test(c) && !/Chromium/.test(c) && existsSync(c));
+  if (!chrome) throw new Error("Google Chrome was not found on this computer.");
+  mkdirSync(profile, { recursive: true, mode: 0o700 });
+  return spawn(chrome, [`--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "about:blank"], { stdio: "ignore" });
+}
+
+/** Lets Chrome close by itself, so that it saves the sign-ins. */
+export async function closeGently(child: ChildProcess) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const gone = new Promise((r) => child.once("exit", r));
+  if (windows) execFile("taskkill", ["/pid", String(child.pid)], () => {});
+  else child.kill("SIGTERM");
+  await Promise.race([gone, new Promise((r) => setTimeout(r, 5000))]);
+}
 
 export function chromeInstalled(): boolean {
   try {

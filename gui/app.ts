@@ -8,6 +8,7 @@ import { formatDuration, usageText } from "../src/format.ts";
 import { createCompare, scoreText } from "./compare.ts";
 import { createGit } from "./git.ts";
 import { createSearch } from "./search.ts";
+import { createTasks } from "./tasks.ts";
 import { createSettings } from "./settings.ts";
 import type { TerminalEvent, TerminalId } from "./terminal.ts";
 import type { Attachment, Entry, ModelChoice, SessionEvent, SettingsView, Status } from "../src/session.ts";
@@ -978,6 +979,7 @@ function rank(query: string, list: string[], limit: number): string[] {
 
 const OWN: Record<string, { description: string; run: (rest: string) => unknown }> = {
   compact: { description: "Summarize the conversation to free up context. Add words to say what to keep", run: (rest) => call("compact", rest) },
+  tasks: { description: "Open web tasks and schedules", run: () => tasksPage.show() },
   search: { description: "Search and replace in the whole project", run: (rest) => searchPage.show(rest) },
   changes: { description: "See and commit changes, or go back to a checkpoint", run: () => gitPage.show() },
   compare: { description: "Send one prompt to several models and see the answers side by side", run: () => comparison.show() },
@@ -1387,7 +1389,7 @@ const settings = createSettings({
   call,
   toast,
   pick: (title, list) => openPalette(title, (q) => list.filter((o) => `${o.label} ${o.detail}`.toLowerCase().includes(q.toLowerCase()))),
-  opened: () => palette.close(),
+  opened: () => (palette.close(), tasksPage.hide()),
   chooseModel: () => run(chooseModel()),
   openFile: (path) => run(openFile(path)),
 });
@@ -1396,7 +1398,7 @@ let gitDiff: monaco.editor.IStandaloneDiffEditor | null = null;
 const gitPage = createGit({
   call,
   toast,
-  opened: () => (palette.close(), settings.hide(), comparison.hide(), searchPage.hide()),
+  opened: () => (palette.close(), settings.hide(), comparison.hide(), searchPage.hide(), tasksPage.hide()),
   pick: (title, list) => openPalette(title, (q) => list.filter((o) => o.label.toLowerCase().includes(q.toLowerCase()) || o === list.at(-1))),
   compare(path, before, after) {
     gitDiff ??= monaco.editor.createDiffEditor($("gitDiff"), { theme: "locode", automaticLayout: true, readOnly: true, fontSize: 13, minimap: { enabled: false }, hideUnchangedRegions: { enabled: true }, useInlineViewWhenSpaceIsLimited: true });
@@ -1408,11 +1410,12 @@ const gitPage = createGit({
   },
 });
 
-const comparison = createCompare({ call, toast, markdown, opened: () => (palette.close(), settings.hide(), gitPage.hide(), searchPage.hide()) });
+const comparison = createCompare({ call, toast, markdown, opened: () => (palette.close(), settings.hide(), gitPage.hide(), searchPage.hide(), tasksPage.hide()) });
+const tasksPage = createTasks({ call, toast, openFile: (p) => run(openFile(p)), opened: () => (palette.close(), settings.hide(), comparison.hide(), gitPage.hide(), searchPage.hide()) });
 const searchPage = createSearch({
   call,
   toast,
-  opened: () => (palette.close(), settings.hide(), gitPage.hide(), comparison.hide()),
+  opened: () => (palette.close(), settings.hide(), gitPage.hide(), comparison.hide(), tasksPage.hide()),
   goTo: (path, line, column, length) =>
     run(
       openFile(path).then(() => {
@@ -1424,6 +1427,7 @@ const searchPage = createSearch({
 });
 
 const commands: Record<string, () => void> = {
+  tasks: () => (root ? tasksPage.show() : toast("Open a folder first.")),
   git: () => (root ? gitPage.show() : toast("Open a folder first.")),
   compare: () => (root ? comparison.show() : toast("Open a folder first.")),
   settings: () => (root ? settings.show() : toast("Open a folder first.")),
@@ -1479,6 +1483,7 @@ $("model").onclick = () => run(chooseModel());
 $("think").onchange = () => run(call("thinking", $<HTMLInputElement>("think").checked));
 $("plan").onchange = () => run(call("planFirst", $<HTMLInputElement>("plan").checked));
 $("gitButton").onclick = commands.git;
+$("tasksButton").onclick = commands.tasks;
 $("update").onclick = () => run(call("openRelease"));
 $("offline").onclick = () => run(call("offline", !status?.offline));
 $("swap").onclick = commands.swapSides;
@@ -1492,7 +1497,7 @@ $("undo").onclick = commands.undoTurn;
 $("new").onclick = commands.newChat;
 $("install").onclick = () => run(call("setup"));
 
-bridge.onEvent((e: SessionEvent | TerminalEvent | { type: "opened"; root: string } | { type: "update"; version: string } | PaneState) => {
+bridge.onEvent((e: SessionEvent | TerminalEvent | { type: "opened"; root: string } | { type: "update"; version: string } | { type: "tasks" } | { type: "problem"; text: string } | PaneState) => {
   switch (e.type) {
     case "opened": {
       for (const t of tabs) {
@@ -1588,6 +1593,10 @@ bridge.onEvent((e: SessionEvent | TerminalEvent | { type: "opened"; root: string
       drawTabs();
       return run(call("read", t.path).then((f) => (t.mtime = f.mtime)));
     }
+    case "tasks":
+      return tasksPage.changed();
+    case "problem":
+      return toast(e.text);
     case "terminal":
     case "terminalExit":
       return terminalEvent(e);

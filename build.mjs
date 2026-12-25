@@ -14,6 +14,7 @@ const monaco = "node_modules/monaco-editor/esm/vs";
 const common = { bundle: true, minify: true, logLevel: "warning", define: { __VERSION__: JSON.stringify(JSON.parse(readFileSync("package.json", "utf8")).version), __ICONS__: JSON.stringify(icons) } };
 await Promise.all([
   build({ ...common, entryPoints: ["gui/main.ts"], outfile: "dist/main.mjs", platform: "node", format: "esm", target: "node24", external: ["electron", "node-pty"], banner: { js: 'import { createRequire as makeRequire } from "node:module"; const require = makeRequire(import.meta.url);' } }),
+  build({ ...common, entryPoints: ["src/job.ts"], outfile: "dist/job.mjs", platform: "node", format: "esm", target: "node24", banner: { js: 'import { createRequire as makeRequire } from "node:module"; const require = makeRequire(import.meta.url);' } }),
   build({ ...common, entryPoints: ["gui/preload.ts"], outfile: "dist/preload.cjs", platform: "node", format: "cjs", external: ["electron"] }),
   build({
     ...common,

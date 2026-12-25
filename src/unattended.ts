@@ -2,7 +2,15 @@ import { loadConfig } from "./config.ts";
 import { type Entry, Session } from "./session.ts";
 
 /** Does one task from start to end without asking anything, and prints what happens. Returns the exit code. */
-export async function runTask(root: string, task: string, print: (line: string) => void, onStop: (stop: () => void) => void = () => {}): Promise<number> {
+export const runTask = (root: string, task: string, print: (line: string) => void, onStop?: (stop: () => void) => void) => inSession(root, print, onStop, (s) => s.send(task, null));
+
+/** Repeats a saved web task. This needs no model. */
+export const runSavedTask = (root: string, name: string, print: (line: string) => void, onStop?: (stop: () => void) => void) =>
+  inSession(root, print, onStop, async (s) => {
+    if (!(await s.runWebTask(name))) throw new Error("The web task failed. Open locode and choose Repair to let the model correct it.");
+  });
+
+async function inSession(root: string, print: (line: string) => void, onStop: (stop: () => void) => void = () => {}, work: (s: Session) => Promise<unknown>): Promise<number> {
   const entries = new Map<number, Entry>();
   const printed = new Set<number>();
   let failed = false;
@@ -15,7 +23,7 @@ export async function runTask(root: string, task: string, print: (line: string) 
       printed.add(e.id);
       if (e.kind === "error") failed = true;
       const text = e.text.replace(/<think>[\s\S]*?<\/think>/g, "").replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "").trim();
-      if (e.kind === "tool") print(`${e.state === "failed" ? "x" : "-"} ${text}`);
+      if (e.kind === "tool") print(`${e.state === "failed" ? "x" : "-"} ${text}${/^Web task /.test(text) && e.detail ? `\n${e.detail}` : ""}`);
       else if (text && e.kind !== "user") print(e.kind === "assistant" ? `\n${text}\n` : text);
     }
   };
@@ -30,7 +38,7 @@ export async function runTask(root: string, task: string, print: (line: string) 
     await s.start();
     s.newChat();
     await s.chromeReady();
-    await s.send(task, null);
+    await work(s);
     await new Promise((r) => setTimeout(r, 200));
     flush(true);
   } finally {
@@ -38,3 +46,6 @@ export async function runTask(root: string, task: string, print: (line: string) 
   }
   return failed ? 1 : 0;
 }
+
+/** Leaving at once would cut off output that is still on its way to the reader. */
+export const printed = () => Promise.all([process.stdout, process.stderr].map((s) => new Promise<void>((done) => void s.write("", () => done()))));

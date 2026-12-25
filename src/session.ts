@@ -1,6 +1,7 @@
+import type { ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { totalmem } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir, totalmem } from "node:os";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { Agent, type AgentEvents } from "./agent.ts";
 import { ActivityLog } from "./activity.ts";
@@ -14,7 +15,7 @@ import { cleanCompletion, type CompletionInput, planCompletion } from "./complet
 import { cacheDir, type Config, configPath, type Role, saveConfig } from "./config.ts";
 import { formatDuration } from "./format.ts";
 import { type Change, Git, type GitView } from "./git.ts";
-import { type Captcha, CAPTCHAS, patience, numbered, READ_PAGE, readPageSpec, CHROME, CHROME_HELP, chromeCommand, chromeInstalled, chromeKind, describeChrome, hasChrome, installChrome, SELENIUMBASE } from "./chrome.ts";
+import { type Captcha, CAPTCHAS, patience, numbered, READ_PAGE, readPageSpec, CHROME, CHROME_HELP, chromeCommand, chromeWithProfile, closeGently, openToSignIn, profileFor, profileInUse, chromeInstalled, chromeKind, describeChrome, hasChrome, installChrome, SELENIUMBASE } from "./chrome.ts";
 import { McpHub, parseServers, type ServerConfig, type ServerEntry, type ServerInfo } from "./mcp.ts";
 import { type Command, expandCommand, findPlugins, installPlugin, loadPlugins, type Plugin, projectCommands, readSkill, removePlugin } from "./plugins.ts";
 import { isDocument, readDocument } from "./documents.ts";
@@ -23,11 +24,13 @@ import { addUsage, monthUsage, noUsage, recordUsage, type Usage } from "./usage.
 import { type Backend, chat, type FimTarget, infill, meter, type Message, probe, type ToolCall } from "./llm.ts";
 import { CodeIndex, listAll, listEmptyFolders } from "./search.ts";
 import { checkProfile, keyOf, type Profile, profileKey, type Score } from "./profiles.ts";
+import { type Done, doubts, isWeb, summary } from "./proof.ts";
 import { sandboxAvailable } from "./sandbox.ts";
 import { outsideScope, parseScope } from "./scope.ts";
 import { assertReachable, connect, isPrivate, network, serviceBackends } from "./services.ts";
 import { findGgufs, Servers } from "./servers.ts";
 import { type ConversationInfo, Conversations, googleDriveFolders, repair } from "./store.ts";
+import { defaultResult, deleteWebTask, recordedPages, resultRequest, runPython, script, stableSelector, type WebRecord, type WebStep, webTaskPath, webTasks, writeWebTask } from "./webtasks.ts";
 import { DeadEnd, type Approval, approvalKey, approvalText, clip, resolveInside, runShell, type ToolContext } from "./tools.ts";
 
 const PLAN_REQUEST = `
@@ -68,7 +71,7 @@ export type Status = {
   usage: Usage;
 };
 export type Extensions = { commands: { name: string; description: string }[]; servers: ServerInfo[]; plugins: { name: string; description: string; version: string; enabled: boolean; summary: string; problem: string }[] };
-export type SettingsView = Pick<Config, "contextLimit" | "maxSteps" | "autoCompact" | "autocomplete" | "backupDir" | "chatUrls" | "modelDirs" | "prompts" | "activePrompt" | "browserAuto" | "commandAuto" | "unattended" | "sandbox" | "notify" | "checkUpdates" | "roles" | "tests"> & { usage: { key: string; usage: Usage }[];  sandboxAvailable: boolean; project: { commands: boolean; check: string; checkOn: boolean; scope: string; rules: number }; googleDrive: string[]; conversationsDir: string; services: { name: string; url: string; models: string[]; hasKey: boolean }[]; profiles: Record<string, Profile>; current: string };
+export type SettingsView = Pick<Config, "contextLimit" | "maxSteps" | "autoCompact" | "autocomplete" | "backupDir" | "chatUrls" | "modelDirs" | "prompts" | "activePrompt" | "browserAuto" | "commandAuto" | "unattended" | "sandbox" | "notify" | "checkUpdates" | "roles" | "tests"> & { usage: { key: string; usage: Usage }[];  sandboxAvailable: boolean; project: { commands: boolean; check: string; checkOn: boolean; scope: string; rules: number; signIns: boolean; hasSignIns: boolean }; googleDrive: string[]; conversationsDir: string; services: { name: string; url: string; models: string[]; hasKey: boolean }[]; profiles: Record<string, Profile>; current: string };
 export type SessionEvent =
   | { type: "entry"; entry: Entry }
   | { type: "entries"; entries: Entry[] }
@@ -123,7 +126,7 @@ export class Session {
   /** Unattended for as long as this session lasts. */
   private once = false;
   /** Choices for this project that stay on this computer. */
-  private choices: { allowAll?: boolean; imported?: boolean; allowedServers?: string[]; serviceModel?: string; planFirst?: boolean; check?: string; checkOff?: boolean; checkAllowed?: string; /** Commands run without asking in this project. */ commands?: boolean } = {};
+  private choices: { allowAll?: boolean; imported?: boolean; allowedServers?: string[]; serviceModel?: string; planFirst?: boolean; check?: string; checkOff?: boolean; checkAllowed?: string; /** Commands run without asking in this project. */ commands?: boolean; /** Chrome keeps its sign-ins for this project. */ signIns?: boolean; /** The local model that was last started from here. */ gguf?: string } = {};
   private store: Conversations;
   private conversation = newConversation();
   private backupState = "";
@@ -137,6 +140,14 @@ export class Session {
   private pageChanged = -1;
   /** The check for humans that stopped the model during this request. */
   private blocked: { why: string; url: string } | null = null;
+  /** What was really done during this request, and every file changed in this conversation. */
+  private done: Done[] = [];
+  private touched = new Set<string>();
+  private oldChat = false;
+  /** The steps in Chrome that can be saved and repeated, and the files that came out of them. */
+  private web: WebRecord = { request: "", steps: [], files: [] };
+  private webFresh = true;
+  private signingIn: ChildProcess | null = null;
   private plugins: Plugin[] = [];
   private commands: Command[] = [];
   private projectServers = "";
@@ -216,6 +227,7 @@ export class Session {
     this.save();
     if (this.backupPending) this.backupNow();
     this.closed = true;
+    if (this.signingIn) void closeGently(this.signingIn);
     this.hub.close();
     this.browser.close();
     this.servers.stop();
@@ -389,6 +401,8 @@ export class Session {
     this.conversation = { id: c.id, title: c.title, created: c.created, updated: c.updated };
     this.entries = c.entries.map((e) => ({ ...e, id: this.nextId++, ...(e.state === "running" ? { state: "failed" as const } : {}) }));
     this.restored = c.messages;
+    this.oldChat = true;
+    this.touched.clear();
     this.usage = c.usage ?? noUsage();
     this.undoSteps = [];
     this.shellNotes = [];
@@ -448,7 +462,7 @@ export class Session {
 
   settings(): SettingsView {
     const { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, browserAuto, commandAuto, unattended, sandbox, notify, checkUpdates, roles, tests } = this.cfg;
-    return { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, browserAuto, commandAuto, unattended, sandbox, notify, checkUpdates, roles, tests, usage: monthUsage(), sandboxAvailable, project: { commands: !!this.choices.commands, check: this.choices.check ?? suggestCheck(this.root), checkOn: !this.choices.checkOff, scope: this.scopeText(), rules: parseScope(this.scopeText()).rules.length }, googleDrive: googleDriveFolders(), conversationsDir: join(this.root, ".locode", "conversations"), // The keys stay out of the window.
+    return { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, browserAuto, commandAuto, unattended, sandbox, notify, checkUpdates, roles, tests, usage: monthUsage(), sandboxAvailable, project: { commands: !!this.choices.commands, check: this.choices.check ?? suggestCheck(this.root), checkOn: !this.choices.checkOff, scope: this.scopeText(), rules: parseScope(this.scopeText()).rules.length, signIns: !!this.choices.signIns, hasSignIns: existsSync(profileFor(this.root)) }, googleDrive: googleDriveFolders(), conversationsDir: join(this.root, ".locode", "conversations"), // The keys stay out of the window.
       services: this.cfg.services.map((s) => ({ name: s.name, url: s.url, models: s.models.map((m) => m.id), hasKey: !!s.key })), profiles: this.cfg.profiles, current: this.agent ? keyOf(this.agent.backend) : "" };
   }
 
@@ -563,7 +577,7 @@ export class Session {
       }
     for (const p of on) for (const [name, c] of Object.entries(p.servers)) guarded(`plugin:${p.name}:${name}`, name, `plugin ${p.name}`, c, { CLAUDE_PLUGIN_ROOT: p.dir });
     if (this.chromeOn()) {
-      if (chromeInstalled()) servers.unshift({ id: CHROME, name: "Chrome", source: "locode", config: { command: chromeCommand(), args: [] }, enabled: true, cwd: this.root, builtin: true });
+      if (chromeInstalled()) servers.unshift({ id: CHROME, name: "Chrome", source: "locode", config: this.choices.signIns ? chromeWithProfile(profileFor(this.root)) : { command: chromeCommand(), args: [] }, enabled: true, cwd: this.root, builtin: true });
       else void this.setUpChrome();
     } else this.chromeSetup?.stop.abort();
     this.hub.sync(this.cfg.offline ? servers.map((s) => ({ ...s, enabled: false })) : servers);
@@ -747,6 +761,7 @@ export class Session {
     if (tool === "start_browser") {
       if (args.headless === undefined && this.cfg.headlessBrowser) args.headless = true;
       if (!hasChrome() && !args.browser_executable_path) args.use_chromium = true;
+      await this.freeProfile(signal);
     }
     const kind = chromeKind(tool);
     if (kind === "acts" || (args.url && args.url !== "about:blank")) {
@@ -758,6 +773,7 @@ export class Session {
     if (!["start_browser", "open_url", "manage_history", "manage_tabs", "close_browser"].includes(tool)) await this.stayOut(signal);
     if (tool === "solve_captcha") return this.passCaptcha(name, signal);
     const tabs = tool === "click_element" ? await this.chromeTabs(signal) : 0;
+    const step = await this.webStep(tool, args, signal);
     const act = () => this.hub.call(name, args, tool === "start_browser" ? AbortSignal.any([signal, AbortSignal.timeout(patience.start)]) : signal);
     const out = await act().catch(async (e) => {
       signal.throwIfAborted();
@@ -769,17 +785,20 @@ export class Session {
     });
     // SeleniumBase reports its problems as ordinary text.
     if (/^Error( (in|starting|calling) |:)/.test(out)) throw new Error(out.replace(/^Error:? ?/, ""));
+    if (step) this.recordStep(step);
     if ((tool === "start_browser" && !args.url) || !["start_browser", "open_url", "click_element", "type_text", "select_option", "manage_history", "manage_tabs"].includes(tool)) return out;
     if (tool !== "type_text" && tool !== "select_option") this.pageChanged = this.step;
     let moved = "";
     if (tool === "click_element") {
       await new Promise((r) => setTimeout(r, 300));
       if ((await this.chromeTabs(signal)) > tabs) moved = "\nThis opened a new tab, and you are in it now.";
+      if (moved && step) step.newTab = true;
     }
     // SeleniumBase itself stays on the old tab, or on one that is gone.
     if (moved || args.action === "close_active_tab") await this.hub.call(this.hub.named(CHROME, "manage_tabs"), { action: "switch_to_newest_tab" }, signal).catch(() => {});
     const filled = tool === "type_text" || tool === "select_option";
     const view = await this.chromePage(signal, 1, filled).catch((e) => `The page could not be read: ${(e as Error).message}`);
+    if (step && !filled) step.page = await this.chromeJs("document.body.innerText", signal).catch(() => "");
     return `${out.replace(/\[data-locode-id="(\d+)"\]/g, "$1")}${moved}\n\n${view}`;
   }
 
@@ -820,6 +839,7 @@ export class Session {
     }
     this.pageChanged = this.step;
     if (!now) this.blocked = null;
+    if (!now) this.recordStep({ tool: "solve_captcha", args: {} });
     if (!now) return `Passed the check for humans (${kind}) on try ${tries}.\n\n${await view()}`;
     const why = now.puzzle ? `${now.kind} shows a puzzle that only a person can solve` : `${now.kind} was not passed after ${tries} ${tries === 1 ? "try" : "tries"}`;
     this.blocked = { why, url: await this.chromeJs("location.href", signal).catch(() => "") };
@@ -1100,8 +1120,13 @@ export class Session {
     return [`Scope of this project, set by the user:`, rules.length ? `The user is authorized to test and connect to these systems: ${rules.join(", ")}. Do not contact any other system without asking.` : "", notes].filter(Boolean).join("\n");
   }
 
-  changeProject(patch: { commands?: unknown; check?: unknown; checkOn?: unknown; scope?: unknown }) {
+  changeProject(patch: { signIns?: unknown; commands?: unknown; check?: unknown; checkOn?: unknown; scope?: unknown }) {
     if (typeof patch.commands === "boolean") this.choices.commands = patch.commands || undefined;
+    if (typeof patch.signIns === "boolean") {
+      if (this.running) throw new Error("Wait until the model has finished, or press Stop.");
+      this.choices.signIns = patch.signIns || undefined;
+      this.loadExtensions();
+    }
     if (typeof patch.check === "string") this.choices.check = patch.check.trim() || undefined;
     // Someone who types a command here has agreed to it.
     if (typeof patch.check === "string") this.choices.checkAllowed = this.choices.check;
@@ -1134,6 +1159,7 @@ export class Session {
     }
     const entry = this.add("tool", `Check: ${command}`, "running");
     const r = await runShell(command, this.root, { signal, sandbox: this.sandbox });
+    this.done.push({ tool: "run_command", detail: command, ok: r.code === 0 });
     const output = clip([r.output.trim(), r.note].filter(Boolean).join("\n") || "(no output)", 6000);
     entry.state = r.code === 0 ? "ok" : "failed";
     entry.detail = output;
@@ -1192,13 +1218,14 @@ export class Session {
 
   // ---- checkpoints and Git ----
 
-  private async checkpoint(label: string) {
-    if (this.pointsProblem) return;
+  private async checkpoint(label: string): Promise<string> {
+    if (this.pointsProblem) return "";
     try {
-      await this.points.save(label);
+      return await this.points.save(label);
     } catch (e) {
       this.pointsProblem = (e as Error).message;
       this.add("notice", `No checkpoints can be made in this project: ${this.pointsProblem}`);
+      return "";
     }
   }
 
@@ -1373,6 +1400,11 @@ export class Session {
     this.save();
     this.browser.follow();
     this.blocked = null;
+    this.done = [];
+    this.webFresh = true;
+    const began = Date.now();
+    let start = "";
+    let proof = "";
     const edits: (typeof this.undoSteps)[number] = new Map();
     let reply: Entry | null = null;
     let tool: Entry | null = null;
@@ -1380,7 +1412,7 @@ export class Session {
     try {
       // A local model that is gone may be replaced by another local one, but never by an online service.
       if (!this.agent || (this.agent.backend.kind !== "openai" && !(await probe(this.agent.backend.url)).length)) {
-        const [b] = await this.servers.backends();
+        const b = (await this.servers.backends())[0] ?? (this.once ? await this.wake(ctl.signal) : null);
         if (!b) throw new Error("No chat model is running. Choose one from the model menu above the chat.");
         this.useBackend(b);
       }
@@ -1434,6 +1466,7 @@ export class Session {
           tool!.detail = clip(result, 6000);
           this.changed(tool!);
           this.record(c, result, ok);
+          this.note(c, tool!.state === "ok");
           if (c.name === "run_command" || c.name.startsWith("mcp__")) this.emit({ type: "disk" });
           this.save();
         },
@@ -1449,7 +1482,7 @@ export class Session {
           }
         },
       };
-      await this.checkpoint(`Before: ${input || "attached files"}`);
+      start = await this.checkpoint(`Before: ${input || "attached files"}`);
       const agent = this.agent!;
       const planning = !!this.choices.planFirst;
       const chosen = planning ? await this.forRole("plan") : null;
@@ -1473,7 +1506,7 @@ export class Session {
           readOnly: looking,
           sandbox: this.sandbox,
           check: looking ? undefined : () => this.check(ctl.signal),
-          beforeCommand: (command) => this.checkpoint(`Before command: ${command}`),
+          beforeCommand: async (command) => void (await this.checkpoint(`Before command: ${command}`)),
           external: (name, args) => this.external(name, args, ctl.signal),
         };
         return agent.run(text, context, events, ctl.signal, images);
@@ -1497,6 +1530,16 @@ export class Session {
         this.add("user", verdict.reason);
         await turn(`Change the plan: ${verdict.reason}\nReply with the whole new plan, starting with "Plan:". Do not change any files yet.`, true);
       }
+      const last = () => agent.messages.at(-1)?.content ?? "";
+      const look = async () => doubts(last(), this.done, await this.fileStates(start, began, edits));
+      // A plan that was not carried out claims nothing.
+      let open = agent.onlyTools ? [] : await look();
+      if (open.length) {
+        this.add("notice", `The answer does not match what was done, so the model checks it again. ${open.join(" ")}`);
+        await turn(`locode compared your answer with its record of what was really done:\n${open.map((d) => `- ${d}`).join("\n")}\nIf this work is missing, do it now with your tools. If you did not do it, correct your answer and say plainly what was not done.`, false);
+        open = await look();
+      }
+      proof = open.join(" ");
     } catch (e) {
       if (ctl.signal.aborted) this.add("notice", "Stopped.");
       else this.add("error", (e as Error).message === "fetch failed" ? `Lost the connection to ${this.agent?.backend.service ?? "the model server"}.` : (e as Error).message);
@@ -1509,6 +1552,7 @@ export class Session {
       }
     }
     await this.reportBlocked();
+    await this.reportProof(start, proof);
     this.add("notice", `Worked for ${formatDuration(this.worked())}`);
     if (edits.size) this.undoSteps.push(edits);
     await this.finish();
@@ -1521,6 +1565,233 @@ export class Session {
     if (!what[c.name] && !at) return;
     const detail = at ? `${at.server}: ${at.tool} ${JSON.stringify(c.args)}` : String(c.args.command ?? c.args.path ?? c.args.url ?? this.describe(c));
     this.activity.add({ by: "model", what: what[c.name] ?? "Used MCP tool", detail, result: ok ? (c.name === "run_command" ? result.split("\n")[0] : "Done") : result.split("\n")[0].slice(0, 200), allowed: this.permission, model: this.agent?.backend.label ?? "" });
+  }
+
+  private note(c: ToolCall, ok: boolean) {
+    const a = c.args;
+    this.done.push({ tool: c.name, detail: String(a.command ?? a.path ?? (isWeb(c.name) ? a.url : "") ?? ""), ok });
+  }
+
+  /** Tells whether a file the answer names was changed during this conversation. */
+  private async fileStates(start: string, began: number, edits: Map<string, unknown>) {
+    for (const f of await this.changedSince(start)) this.touched.add(f);
+    for (const f of edits.keys()) this.touched.add(this.rel(f));
+    const all = await Promise.resolve(listAll(this.root)).catch(() => null);
+    const known = all ? [...all.files, ...all.others] : this.files;
+    return (path: string) => {
+      const clean = path.replace(/^\.\//, "");
+      const places = [clean, ...known.filter((f) => f.endsWith(`/${clean}`))].filter((f) => existsSync(join(this.root, f)));
+      if (!places.length) return [...this.touched].some((f) => f === clean || f.endsWith(`/${clean}`)) ? "changed" : "missing";
+      // An older conversation may speak of work that was done before locode kept this record.
+      return this.oldChat || places.some((f) => this.touched.has(f) || statSync(join(this.root, f)).mtimeMs >= began) ? "changed" : "same";
+    };
+  }
+
+  private async changedSince(start: string): Promise<string[]> {
+    return start ? this.points.difference(start).catch(() => []) : [];
+  }
+
+  /** Says what was recorded, whatever the model says about it. */
+  private async reportProof(start: string, open: string) {
+    const changed = await this.changedSince(start);
+    for (const f of changed) this.touched.add(f);
+    // Git ignores some files, but an edit by the model is known anyway.
+    const edited = this.done.filter((d) => d.ok && (d.tool === "edit_file" || d.tool === "write_file")).map((d) => d.detail.replace(/^\.\//, ""));
+    const line = summary(this.done, [...new Set([...changed, ...edited.filter((f) => existsSync(join(this.root, f)))])]);
+    if (line) this.add("notice", line);
+    if (open) this.add("error", `Not proven: ${open} Check this yourself before you rely on it.`);
+    if (!this.webFresh)
+      this.web.files = changed.slice(0, 5).flatMap((path) => {
+        try {
+          const text = readFileSync(join(this.root, path), "utf8");
+          return text.length < 20_000 && !text.includes("\0") ? [{ path, content: text }] : [];
+        } catch {
+          return [];
+        }
+      });
+  }
+
+  // ---- web tasks ----
+
+  /** Must be called before the action, because a click can remove the element it needs. */
+  private async webStep(tool: string, args: Record<string, any>, signal: AbortSignal): Promise<WebStep | null> {
+    if (tool === "run_javascript") return { tool, args };
+    if (!["start_browser", "open_url", "click_element", "type_text", "select_option", "manage_history", "manage_tabs"].includes(tool)) return null;
+    if ((tool === "start_browser" && !args.url) || args.action === "list" || args.action === "list_tabs") return null;
+    const key = tool === "select_option" ? "dropdown_selector" : "selector";
+    if (!args[key]) return { tool, args };
+    const found = await this.chromeJs(stableSelector(String(args[key])), signal).then((t) => JSON.parse(t) as { sel: string; secret: boolean }).catch(() => null);
+    return { tool, args: found && !args.nth ? { ...args, [key]: found.sel } : args, ...(found?.secret ? { secret: true } : {}) };
+  }
+
+  private recordStep(step: WebStep) {
+    if (this.webFresh) {
+      const request = this.entries.findLast((e) => e.kind === "user")?.text ?? "";
+      // Going on in the same window continues the steps of the request before.
+      if (step.tool === "start_browser" || !this.web.steps.length) this.web = { request, steps: [], files: [] };
+      else this.web.request += `; then: ${request}`;
+      this.webFresh = false;
+    }
+    this.web.steps.push(step);
+  }
+
+  webView() {
+    return { tasks: webTasks(this.root), steps: this.running ? 0 : this.web.steps.length, request: this.web.request.slice(0, 200) };
+  }
+
+  private get secretsFile() {
+    return join(dirname(configPath), "web-secrets.json");
+  }
+  private webSecrets(): Record<string, string[]> {
+    try {
+      return JSON.parse(readFileSync(this.secretsFile, "utf8"));
+    } catch {
+      return {};
+    }
+  }
+  private keepSecrets(name: string, values: string[]) {
+    const all = this.webSecrets();
+    delete all[webTaskPath(this.root, name)];
+    if (values.length) all[webTaskPath(this.root, name)] = values;
+    mkdirSync(dirname(configPath), { recursive: true });
+    writeFileSync(this.secretsFile, JSON.stringify(all), { mode: 0o600 });
+  }
+
+  /** Writes the steps as a script. The model only adds the part that makes files out of the pages, and that part is tested first. */
+  async saveWebTask(name: string) {
+    webTaskPath(this.root, name);
+    if (this.running) throw new Error("Wait until the model has finished, or press Stop.");
+    if (!this.web.steps.length) throw new Error("There are no steps in Chrome to save yet.");
+    const secrets = this.web.steps.filter((s) => s.secret).map((s) => String(s.args.text ?? ""));
+    const record: WebRecord = { ...this.web, request: secrets.reduce((t, s) => (s ? t.replaceAll(s, "(password)") : t), this.web.request) };
+    await this.task(`Save web task ${name}`, async (entry, signal) => {
+      let result = defaultResult(name);
+      let said = "It saves the text of the last page.";
+      if (record.files.length && this.agent) {
+        const made = await this.resultPart(record, signal, (t) => {
+          entry.detail = t;
+          this.changed(entry);
+        });
+        if (made) result = made;
+        said = made ? `It makes ${record.files.map((f) => f.path).join(", ")} from the pages, which was tested with the recorded pages.` : `The model could not write a part that makes ${record.files.map((f) => f.path).join(", ")} correctly. Instead, ${said.replace("It", "it")}`;
+      }
+      writeWebTask(this.root, name, script(record, result));
+      this.keepSecrets(name, secrets);
+      entry.detail = `${record.steps.length} steps in .locode/web/${name}.py. ${said}`;
+    });
+  }
+
+  private async resultPart(record: WebRecord, signal: AbortSignal, say: (t: string) => void): Promise<string | null> {
+    const dir = mkdtempSync(join(tmpdir(), "locode-web-"));
+    const messages: Message[] = [{ role: "system", content: "You write short, exact Python scripts." }, { role: "user", content: resultRequest(record) }];
+    try {
+      writeFileSync(join(dir, "pages.json"), JSON.stringify(recordedPages(record)));
+      for (let i = 1; i <= 3; i++) {
+        say(`Writing the part that makes the files, try ${i}`);
+        const r = await chat(this.agent!.backend, messages, { thinking: false, maxTokens: 2500, numCtx: this.agent!.window, signal });
+        const code = r.content.match(/```(?:python|py)?\s*\n([\s\S]*?)```/)?.[1]?.trim();
+        let problem = "Reply with one Python code block.";
+        if (code) {
+          const verdict = await this.approve({ kind: "command", command: `python (test of the new web task)\n${code}`, why: "Test this code with the recorded pages?" });
+          if (!verdict.ok) return null;
+          const out = join(dir, `try${i}`);
+          mkdirSync(out);
+          for (const f of record.files) mkdirSync(dirname(resolveInside(out, f.path)), { recursive: true });
+          writeFileSync(join(out, "task.py"), script({ ...record, steps: [] }, code));
+          const ran = await runPython(join(out, "task.py"), out, { LOCODE_PAGES: join(dir, "pages.json") }, signal, undefined, 30_000);
+          signal.throwIfAborted();
+          const flat = (t: string) => t.replace(/\s+/g, " ").trim();
+          const wrong = record.files.find((f) => !existsSync(join(out, f.path)) || flat(readFileSync(join(out, f.path), "utf8")) !== flat(f.content));
+          if (ran.ok && !wrong) return code;
+          problem = !ran.ok ? `The code failed:\n${ran.output.slice(-1500)}` : `${wrong!.path} is not right. It contains:\n${existsSync(join(out, wrong!.path)) ? readFileSync(join(out, wrong!.path), "utf8").slice(0, 1500) : "(it was not created)"}\n\nIt must contain:\n${wrong!.content.slice(0, 1500)}`;
+        }
+        messages.push({ role: "assistant", content: r.content }, { role: "user", content: `${problem}\nReply with the whole corrected code in one block.` });
+      }
+      return null;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  deleteWebTask(name: string) {
+    deleteWebTask(this.root, name);
+    this.keepSecrets(name, []);
+  }
+
+  /** Repeats a saved task without a model. */
+  async runWebTask(name: string): Promise<boolean> {
+    const path = webTaskPath(this.root, name);
+    if (this.running) throw new Error("Wait until the model has finished, or press Stop.");
+    if (!existsSync(path)) throw new Error(`There is no web task named ${name}.`);
+    if (this.cfg.offline) throw new Error("Offline is on. Switch it off to use web pages.");
+    if (!chromeInstalled()) throw new Error("Chrome is not ready yet. Wait until its setup has finished.");
+    const outside = outsideScope(readFileSync(path, "utf8").match(/^ {4}step\(.*$/gm)?.join("\n") ?? "", parseScope(this.scopeText()));
+    if (outside.length) throw new Error(`This task uses ${outside.join(", ")}, which is not in the scope of this project.`);
+    let ok = false;
+    await this.checkpoint(`Before web task: ${name}`);
+    await this.task(`Web task ${name}`, async (entry, signal) => {
+      const env: Record<string, string> = Object.fromEntries((this.webSecrets()[path] ?? []).map((s, i) => [`LOCODE_SECRET_${i + 1}`, s]));
+      if (this.cfg.headlessBrowser) env.LOCODE_HEADLESS = "1";
+      if (!hasChrome()) env.LOCODE_CHROMIUM = "1";
+      if (this.choices.signIns) {
+        await this.freeProfile(signal);
+        env.LOCODE_PROFILE = profileFor(this.root);
+      }
+      const r = await runPython(path, this.root, env, signal, (all) => {
+        entry.detail = all;
+        this.changed(entry);
+      });
+      ok = r.ok;
+      entry.detail = r.output;
+      this.activity.add({ by: "you", what: "Ran web task", detail: name, result: ok ? "Done" : r.output.split("\n").findLast((l) => l.startsWith("FAILED")) ?? "Failed", allowed: "", model: "" });
+      this.emit({ type: "disk" });
+      this.broken = ok ? null : { name, output: r.output.slice(-1500) };
+      if (!ok) throw new Error(signal.aborted ? "Stopped." : r.output || "The script failed without a message.");
+    });
+    this.save();
+    await this.refreshFiles();
+    return ok;
+  }
+  private broken: { name: string; output: string } | null = null;
+
+  /** Lets the model look at the page and correct the script. It does not repeat the whole task, which could order something twice. */
+  repairWebTask(name: string) {
+    const path = webTaskPath(this.root, name);
+    if (!existsSync(path)) throw new Error(`There is no web task named ${name}.`);
+    if (this.running) throw new Error("Wait until the model has finished, or press Stop.");
+    const why = this.broken?.name === name ? this.broken.output : "It does not work any more.";
+    void this.send(`Repair the saved web task .locode/web/${name}.py. It drives Chrome with SeleniumBase, and a step in it stopped working:\n\n${why}\n\n1. Read the script.\n2. Use the Chrome tools to open the page where it failed, and find out what changed. Do not submit, order, pay or send anything.\n3. Change only the broken step in the script, and use a CSS selector that you saw on the page. Do not use the numbers in brackets, because the script does not know them.\nDo not run the script. I will do that myself.`, null);
+  }
+
+  // ---- saved sign-ins ----
+
+  /** Only one Chrome at a time can use a profile. */
+  private async freeProfile(signal: AbortSignal) {
+    if (!this.choices.signIns) return;
+    const profile = profileFor(this.root);
+    mkdirSync(profile, { recursive: true, mode: 0o700 });
+    if (this.signingIn) await closeGently(this.signingIn);
+    const close = this.hub.named(CHROME, "close_browser");
+    if (close && profileInUse(profile)) await this.hub.call(close, {}, signal).catch(() => {});
+    for (let i = 0; i < 40 && profileInUse(profile); i++) await new Promise((r) => setTimeout(r, 100));
+    if (profileInUse(profile)) throw new Error("Another Chrome window is using the saved sign-ins of this project. Close that window first.");
+  }
+
+  async openSignIn() {
+    if (this.running) throw new Error("Wait until the model has finished, or press Stop.");
+    if (!this.choices.signIns) throw new Error("Switch on saved sign-ins first.");
+    if (this.signingIn && this.signingIn.exitCode === null && this.signingIn.signalCode === null) throw new Error("The Chrome window for signing in is already open.");
+    await this.freeProfile(AbortSignal.timeout(10_000));
+    const child = openToSignIn(profileFor(this.root));
+    child.on("error", (e) => this.add("error", `Chrome could not be opened: ${e.message}`));
+    child.on("exit", () => this.signingIn === child && (this.signingIn = null));
+    this.signingIn = child;
+  }
+
+  async forgetSignIns() {
+    if (this.running) throw new Error("Wait until the model has finished, or press Stop.");
+    await this.freeProfile(AbortSignal.timeout(10_000));
+    rmSync(profileFor(this.root), { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 
   private async finish() {
@@ -1559,6 +1830,8 @@ export class Session {
     this.undoSteps = [];
     this.shellNotes = [];
     this.conversation = newConversation();
+    this.oldChat = false;
+    this.touched.clear();
     this.usage = noUsage();
     this.emit({ type: "entries", entries: [] });
     this.status();
@@ -1804,6 +2077,15 @@ export class Session {
     this.restored = this.agent?.messages.slice(1) ?? this.restored;
   }
 
+  /** A scheduled task may start when no model is running. Then the one last used here is started for it. */
+  private async wake(signal: AbortSignal): Promise<Backend | null> {
+    const all = findGgufs(this.cfg.modelDirs);
+    const gguf = all.find((g) => g.path === this.choices.gguf) ?? (all.length === 1 ? all[0] : null);
+    if (!gguf) return null;
+    this.add("notice", `Starting ${gguf.name}.`);
+    return this.servers.startChat(gguf, signal);
+  }
+
   async useModel(id: string) {
     if (this.running) return;
     const online = this.serviceModel(id);
@@ -1816,6 +2098,10 @@ export class Session {
       return;
     }
     const gguf = findGgufs(this.cfg.modelDirs).find((g) => `file:${g.path}` === id);
+    if (gguf) {
+      this.choices.gguf = gguf.path;
+      this.saveChoices();
+    }
     if (gguf) await this.task(`Start ${gguf.name}`, async (_, signal) => this.useBackend(await this.servers.startChat(gguf, signal)));
   }
 
