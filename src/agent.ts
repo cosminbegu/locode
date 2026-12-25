@@ -61,6 +61,8 @@ export class Agent {
   /** Limits the model to these built-in tools. */
   onlyTools: string[] | null = null;
   temperature?: number;
+  /** Another model that writes the summaries, if there is one. */
+  summarizer: Backend | null = null;
   private request = "";
   private charsPerToken = 3.3;
   private root: string;
@@ -103,7 +105,10 @@ export class Agent {
   async summarize(signal: AbortSignal, focus = "", working = false): Promise<string> {
     const ask: Message[] = [...this.messages.map(({ reasoning, ...m }) => (this.backend.kind === "openai" && reasoning ? { ...m, reasoning } : m)), { role: "user", content: SUMMARY_REQUEST + (focus && `\nThe user asked to keep this in particular: ${focus}`) }];
     // The tools stay in the request so the server can reuse the prompt it has already read.
-    const call = (tools?: ToolSpec[]) => chat(this.backend, ask, { tools, signal, thinking: false, maxTokens: Math.min(this.reserve, 3000), numCtx: this.window });
+    // A model with a smaller window than this conversation could not read it.
+    const other = this.summarizer && this.summarizer.ctx - this.reserve > this.estimate() ? this.summarizer : null;
+    const backend = other ?? this.backend;
+    const call = (tools?: ToolSpec[]) => chat(backend, ask, { tools, signal, thinking: false, maxTokens: Math.min(this.reserve, 3000), numCtx: this.window });
     let r = await call(this.tools);
     if (!r.content.trim() || r.toolCalls.length) r = await call();
     const summary = r.content.replace(/<think>[\s\S]*?<\/think>/g, "").trim();

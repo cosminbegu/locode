@@ -2,12 +2,16 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import type { Task } from "./compare.ts";
 import type { ServerConfig } from "./mcp.ts";
 import type { Profile, Score } from "./profiles.ts";
 import type { SandboxMode } from "./sandbox.ts";
 import type { Service } from "./services.ts";
 
 export type Prompt = { name: string; text: string };
+
+/** plan: thinks before changes. edit: quick edits and commit messages. summary: compacts the conversation. */
+export type Role = "plan" | "edit" | "summary";
 
 export type Config = {
   /** Chat servers to probe, in order. The first that answers is used. */
@@ -53,6 +57,12 @@ export type Config = {
   offline: boolean;
   /** Tells you when the model has finished or needs you, while you are in another window. */
   notify: boolean;
+  /** Asks GitHub once a day whether there is a new version. */
+  checkUpdates: boolean;
+  /** Models, by profileKey, for jobs that should not use the model in the chat. */
+  roles: Partial<Record<Role, string>>;
+  /** Your own tasks for measuring models. */
+  tests: Task[];
 };
 
 const defaults: Config = {
@@ -86,6 +96,9 @@ const defaults: Config = {
   sandbox: "off",
   offline: false,
   notify: true,
+  checkUpdates: false,
+  roles: {},
+  tests: [],
 };
 
 export const configPath = process.env.LOCODE_CONFIG ?? join(homedir(), ".config", "locode", "config.json");

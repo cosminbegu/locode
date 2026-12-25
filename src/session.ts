@@ -7,10 +7,11 @@ import { ActivityLog } from "./activity.ts";
 import { Browser } from "./browser.ts";
 import { suggestCheck } from "./check.ts";
 import { type Checkpoint, Checkpoints } from "./checkpoints.ts";
-import { compare, type CompareRun, type Contestant, READ_ONLY } from "./compare.ts";
+import { compare, type CompareRun, type Contestant, READ_ONLY, type Task } from "./compare.ts";
+import { type Download, downloadModel, type ModelFile, modelFiles, searchModels } from "./downloads.ts";
 import { decodeText } from "./buffer.ts";
 import { cleanCompletion, type CompletionInput, planCompletion } from "./complete.ts";
-import { cacheDir, type Config, configPath, saveConfig } from "./config.ts";
+import { cacheDir, type Config, configPath, type Role, saveConfig } from "./config.ts";
 import { formatDuration } from "./format.ts";
 import { type Change, Git, type GitView } from "./git.ts";
 import { McpHub, parseServers, type ServerConfig, type ServerEntry, type ServerInfo } from "./mcp.ts";
@@ -65,7 +66,7 @@ export type Status = {
   usage: Usage;
 };
 export type Extensions = { commands: { name: string; description: string }[]; servers: ServerInfo[]; plugins: { name: string; description: string; version: string; enabled: boolean; summary: string; problem: string }[] };
-export type SettingsView = Pick<Config, "contextLimit" | "maxSteps" | "autoCompact" | "autocomplete" | "backupDir" | "chatUrls" | "modelDirs" | "prompts" | "activePrompt" | "browserAuto" | "sandbox" | "notify"> & { usage: { key: string; usage: Usage }[];  sandboxAvailable: boolean; project: { check: string; checkOn: boolean; scope: string; rules: number }; googleDrive: string[]; conversationsDir: string; services: { name: string; url: string; models: string[]; hasKey: boolean }[]; profiles: Record<string, Profile>; current: string };
+export type SettingsView = Pick<Config, "contextLimit" | "maxSteps" | "autoCompact" | "autocomplete" | "backupDir" | "chatUrls" | "modelDirs" | "prompts" | "activePrompt" | "browserAuto" | "sandbox" | "notify" | "checkUpdates" | "roles" | "tests"> & { usage: { key: string; usage: Usage }[];  sandboxAvailable: boolean; project: { check: string; checkOn: boolean; scope: string; rules: number }; googleDrive: string[]; conversationsDir: string; services: { name: string; url: string; models: string[]; hasKey: boolean }[]; profiles: Record<string, Profile>; current: string };
 export type SessionEvent =
   | { type: "entry"; entry: Entry }
   | { type: "entries"; entries: Entry[] }
@@ -74,7 +75,8 @@ export type SessionEvent =
   | { type: "written"; path: string; text: string | null }
   | { type: "disk" }
   | { type: "git"; repo: boolean; branch: string; changes: number }
-  | { type: "compare"; runs: CompareRun[]; active: boolean; judged: string }
+  | { type: "compare"; runs: CompareRun[]; active: boolean; judged: string; tasks: Task[] | null }
+  | { type: "download"; download: Download }
   | { type: "extensions"; extensions: Extensions }
   | { type: "approval"; id: number; request: Approval; /** Systems the request names that are not in the scope. */ outside: string[] }
   | { type: "approvalDone" };
@@ -198,6 +200,7 @@ export class Session {
     this.answer(false);
     this.fimRequest?.abort();
     this.quick?.abort();
+    this.downloading?.abort();
     this.save();
     if (this.backupPending) this.backupNow();
     this.closed = true;
@@ -416,6 +419,7 @@ export class Session {
     }
     const agent = this.agent;
     await this.task("Compact the conversation", async (entry, signal) => {
+      agent.summarizer = await this.forRole("summary");
       entry.detail = await agent.summarize(signal, focus);
       entry.text = "Conversation compacted. The model now works from this summary";
     });
@@ -431,8 +435,8 @@ export class Session {
   // ---- settings ----
 
   settings(): SettingsView {
-    const { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, browserAuto, sandbox, notify } = this.cfg;
-    return { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, browserAuto, sandbox, notify, usage: monthUsage(), sandboxAvailable, project: { check: this.choices.check ?? suggestCheck(this.root), checkOn: !this.choices.checkOff, scope: this.scopeText(), rules: parseScope(this.scopeText()).rules.length }, googleDrive: googleDriveFolders(), conversationsDir: join(this.root, ".locode", "conversations"), // The keys stay out of the window.
+    const { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, browserAuto, sandbox, notify, checkUpdates, roles, tests } = this.cfg;
+    return { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, browserAuto, sandbox, notify, checkUpdates, roles, tests, usage: monthUsage(), sandboxAvailable, project: { check: this.choices.check ?? suggestCheck(this.root), checkOn: !this.choices.checkOff, scope: this.scopeText(), rules: parseScope(this.scopeText()).rules.length }, googleDrive: googleDriveFolders(), conversationsDir: join(this.root, ".locode", "conversations"), // The keys stay out of the window.
       services: this.cfg.services.map((s) => ({ name: s.name, url: s.url, models: s.models.map((m) => m.id), hasKey: !!s.key })), profiles: this.cfg.profiles, current: this.agent ? keyOf(this.agent.backend) : "" };
   }
 
@@ -451,6 +455,22 @@ export class Session {
     if ("contextLimit" in patch) next.contextLimit = number(patch.contextLimit, 4096, 2_000_000, "The context limit");
     if ("maxSteps" in patch) next.maxSteps = number(patch.maxSteps, 1, 1000, "The step limit");
     if ("autoCompact" in patch) next.autoCompact = patch.autoCompact === true;
+    if ("checkUpdates" in patch) next.checkUpdates = patch.checkUpdates === true;
+    if ("roles" in patch) next.roles = Object.fromEntries((["plan", "edit", "summary"] as const).flatMap((r) => ((patch.roles as any)?.[r] ? [[r, String((patch.roles as any)[r])]] : [])));
+    if ("tests" in patch) {
+      next.tests = (patch.tests as any[]).slice(0, 50).map((t, i) => ({ name: String(t.name).trim() || `Task ${i + 1}`, prompt: String(t.prompt), expect: String(t.expect ?? "") }));
+      for (const t of next.tests) {
+        if (!t.prompt.trim()) throw new Error(`Write a prompt for "${t.name}".`);
+        for (const l of t.expect.split("\n")) {
+          const re = l.trim().match(/^\/(.+)\/([ims]*)$/);
+          try {
+            if (re) new RegExp(re[1], re[2]);
+          } catch {
+            throw new Error(`${l.trim()} is not a valid regular expression.`);
+          }
+        }
+      }
+    }
     if ("notify" in patch) next.notify = patch.notify === true;
     if ("autocomplete" in patch) next.autocomplete = patch.autocomplete === true;
     if ("chatUrls" in patch) next.chatUrls = urls(patch.chatUrls);
@@ -827,6 +847,7 @@ export class Session {
   setOffline(on: boolean) {
     saveConfig({ offline: on });
     network.offline = this.cfg.offline = this.browser.localOnly = on;
+    if (on) this.downloading?.abort();
     // A page that is already open could still load things from the internet.
     this.browser.close();
     this.loadExtensions();
@@ -918,7 +939,7 @@ export class Session {
     if (this.running) throw new Error("Wait until the model has finished, or press Stop.");
     if (!this.agent) throw new Error("Choose a model first.");
     if (!q.request.trim()) throw new Error("Say what should change.");
-    const b = this.agent.backend;
+    const b = (await this.forRole("edit")) ?? this.agent.backend;
     if (q.lines.length > this.agent.window * 1.2) throw new Error("This selection is too long for the model. Select fewer lines.");
     this.quick?.abort();
     const ctl = (this.quick = new AbortController());
@@ -1021,7 +1042,7 @@ export class Session {
     if (!this.agent) throw new Error("Choose a model first.");
     const text = clip(await this.repo.diff(changes), Math.min(24_000, this.agent.window * 1.5));
     if (!text) throw new Error("There is nothing to describe.");
-    const r = await chat(this.agent.backend, [
+    const r = await chat((await this.forRole("edit")) ?? this.agent.backend, [
       { role: "system", content: "You write Git commit messages. Reply with the message only: one line of at most 70 characters in the imperative mood, such as \"Fix median for even lengths\". Add a blank line and a short explanation only if the change is not obvious." },
       { role: "user", content: `Write the message for this change:\n\n${text}` },
     ], { thinking: false, maxTokens: 300, numCtx: this.agent.window, signal: AbortSignal.timeout(120_000) });
@@ -1116,6 +1137,7 @@ export class Session {
     const edits: (typeof this.undoSteps)[number] = new Map();
     let reply: Entry | null = null;
     let tool: Entry | null = null;
+    let worker: Backend | null = null;
     try {
       // A local model that is gone may be replaced by another local one, but never by an online service.
       if (!this.agent || (this.agent.backend.kind !== "openai" && !(await probe(this.agent.backend.url)).length)) {
@@ -1189,8 +1211,17 @@ export class Session {
       };
       await this.checkpoint(`Before: ${input || "attached files"}`);
       const agent = this.agent!;
+      const planning = !!this.choices.planFirst;
+      const chosen = planning ? await this.forRole("plan") : null;
+      const planner = chosen && (!pictures.length || chosen.vision) ? chosen : null;
+      agent.summarizer = await this.forRole("summary");
+      if (planner) this.add("notice", `${planner.label} makes the plan.`);
+      else if (planning && this.cfg.roles.plan && this.cfg.roles.plan !== keyOf(agent.backend)) this.add("notice", "The model you chose for plans is not available, so the model in the chat makes the plan.");
+      worker = agent.backend;
       const turn = (text: string, looking: boolean, images: string[] = []) => {
         agent.onlyTools = looking ? READ_ONLY : null;
+        agent.backend = (looking && planner) || worker!;
+        this.configure(agent);
         reply = null;
         const context: ToolContext = {
           root: this.root,
@@ -1207,7 +1238,6 @@ export class Session {
         };
         return agent.run(text, context, events, ctl.signal, images);
       };
-      const planning = !!this.choices.planFirst;
       await turn((await this.expand(wanted || "Look at what I attached.", editor, attachments)) + (planning ? PLAN_REQUEST : ""), planning, pictures.map((a) => a.image!));
       while (planning) {
         const plan = agent.messages.at(-1)!.content.replace(/<think>[\s\S]*?<\/think>/g, "").trim();
@@ -1231,7 +1261,13 @@ export class Session {
       if (ctl.signal.aborted) this.add("notice", "Stopped.");
       else this.add("error", (e as Error).message === "fetch failed" ? `Lost the connection to ${this.agent?.backend.service ?? "the model server"}.` : (e as Error).message);
     }
-    if (this.agent) this.agent.onlyTools = null;
+    if (this.agent) {
+      this.agent.onlyTools = null;
+      if (worker) {
+        this.agent.backend = worker;
+        this.configure(this.agent);
+      }
+    }
     this.add("notice", `Worked for ${formatDuration(this.worked())}`);
     if (edits.size) this.undoSteps.push(edits);
     await this.finish();
@@ -1332,16 +1368,63 @@ export class Session {
     ];
   }
 
+  /** The model chosen for a job, if it is available right now. Otherwise the model in the chat does it. */
+  private async forRole(role: Role): Promise<Backend | null> {
+    const key = this.cfg.roles[role];
+    if (!key || (this.agent && keyOf(this.agent.backend) === key)) return null;
+    const online = serviceBackends(this.cfg.services).find((b) => keyOf(b) === key);
+    if (online) return this.cfg.offline && !isPrivate(online.url) ? null : online;
+    return (await this.servers.backends()).find((b) => keyOf(b) === key) ?? null;
+  }
+
+  // ---- downloading models ----
+
+  private downloading: AbortController | null = null;
+
+  findModels(query: string) {
+    return searchModels(query);
+  }
+
+  /** Lists the versions of a model with whether each fits in memory. */
+  async modelVersions(id: string): Promise<{ files: (ModelFile & { fits: boolean })[]; dir: string; memory: number }> {
+    const memory = totalmem() / 1e9;
+    return { files: (await modelFiles(id)).map((f) => ({ ...f, fits: (f.size / 1e9) * 1.1 + 4 < memory })), dir: this.modelDir, memory: Math.round(totalmem() / 2 ** 30) };
+  }
+
+  private get modelDir(): string {
+    const dirs = this.cfg.modelDirs;
+    const dir = dirs.find((d) => basename(d) === "models") ?? dirs[0];
+    if (!dir) throw new Error("Add a folder for models in Settings first.");
+    return dir;
+  }
+
+  async downloadModel(id: string, name: string, size: number): Promise<void> {
+    if (this.downloading) throw new Error("Another model is still being downloaded.");
+    const ctl = (this.downloading = new AbortController());
+    try {
+      const file = (await modelFiles(id)).find((f) => f.name === name && f.size === size);
+      if (!file) throw new Error("This version is no longer available.");
+      await downloadModel(id, file, this.modelDir, ctl.signal, (download) => this.emit({ type: "download", download }));
+    } finally {
+      this.downloading = null;
+    }
+  }
+
+  stopDownload() {
+    this.downloading?.abort();
+  }
+
   // ---- comparing ----
 
   private runs: CompareRun[] = [];
   private judged = "";
+  private tasks: Task[] | null = null;
   private compareTimer: NodeJS.Timeout | null = null;
 
   private showRuns() {
     this.compareTimer ??= setTimeout(() => {
       this.compareTimer = null;
-      this.emit({ type: "compare", runs: this.runs, active: !!this.running, judged: this.judged });
+      this.emit({ type: "compare", runs: this.runs, active: !!this.running, judged: this.judged, tasks: this.tasks });
     }, 60);
   }
 
@@ -1353,17 +1436,31 @@ export class Session {
     return { need: largest ? Math.ceil((running + largest) * 1.1 + 4) : 0, total: Math.round(totalmem() / 2 ** 30) };
   }
 
+  /** Runs all saved tasks on each model and checks the answers. */
+  async runTests(ids: string[], canRead: boolean) {
+    if (!this.cfg.tests.length) throw new Error("Add a task first.");
+    await this.compareAll(ids, this.cfg.tests, canRead, true);
+  }
+
   async compare(ids: string[], prompt: string, canRead: boolean) {
-    if (this.running) throw new Error("Wait until the model has finished, or press Stop.");
     if (!prompt.trim()) throw new Error("Write a prompt first.");
-    if (ids.length < 2 || ids.length > 4) throw new Error("Choose two to four models.");
+    await this.compareAll(ids, [{ name: "", prompt, expect: "" }], canRead, false);
+  }
+
+  private async compareAll(ids: string[], tasks: Task[], canRead: boolean, testing: boolean) {
+    if (this.running) throw new Error("Wait until the model has finished, or press Stop.");
+    if (ids.length < (testing ? 1 : 2) || ids.length > 4) throw new Error(testing ? "Choose one to four models." : "Choose two to four models.");
     const ctl = this.begin();
     try {
       const choices = await this.models();
       const live = await this.servers.backends();
       const files = findGgufs(this.cfg.modelDirs);
       const problems: string[] = [];
-      const attached = await this.mentions(prompt, (t) => problems.push(t));
+      const full: Task[] = [];
+      for (const t of tasks) {
+        const attached = await this.mentions(t.prompt, (p) => problems.push(testing ? `${t.name}: ${p}` : p));
+        full.push(attached.length ? { ...t, prompt: `${t.prompt}\n\n<context>\n${attached.join("\n\n")}\n</context>` } : t);
+      }
       if (problems.length) throw new Error(problems.join(" "));
       const contestants = ids.map((id): Contestant => {
         const m = choices.find((x) => x.id === id);
@@ -1375,7 +1472,7 @@ export class Session {
         const file = files.find((g) => `file:${g.path}` === id);
         return {
           online: m.online,
-          run: { id, key: m.key, label: m.label, detail: file ? "Loaded for this comparison" : m.detail, instructions: own?.name ?? "", state: "waiting", text: "", activity: "", lookups: 0, loadMs: 0, firstMs: 0, totalMs: 0, speed: 0, error: "" },
+          runs: tasks.map((_, task) => ({ task, passed: null, id, key: m.key, label: m.label, detail: file ? "Loaded for this comparison" : m.detail, instructions: own?.name ?? "", state: "waiting", text: "", activity: "", lookups: 0, loadMs: 0, firstMs: 0, totalMs: 0, speed: 0, error: "" })),
           ready: async (signal) => (backend ? { backend, release: async () => {} } : this.servers.startTemporary(file!, context, signal)),
           configure: (agent) => {
             this.configure(agent);
@@ -1385,12 +1482,13 @@ export class Session {
           },
         };
       });
-      this.runs = contestants.map((c) => c.run);
+      this.runs = contestants.flatMap((c) => c.runs);
+      this.tasks = testing ? tasks : null;
       this.judged = "";
       this.status();
       this.showRuns();
       const ctx = { root: this.root, files: { read: (p: string) => this.current(p), write: () => {} }, index: this.index, browser: this.browser, approve: async () => ({ ok: false }), signal: ctl.signal, readOnly: true };
-      await compare(contestants, attached.length ? `${prompt}\n\n<context>\n${attached.join("\n\n")}\n</context>` : prompt, this.root, ctx, canRead, ctl.signal, () => this.showRuns());
+      await compare(contestants, full, this.root, ctx, canRead, ctl.signal, () => this.showRuns());
     } finally {
       this.running = null;
       this.status();
@@ -1402,7 +1500,7 @@ export class Session {
   judge(id: string) {
     const done = this.runs.filter((r) => r.state === "done");
     const best = done.find((r) => r.id === id);
-    if (this.running || this.judged || !best) return;
+    if (this.running || this.judged || !best || this.tasks) return;
     const scores = { ...this.cfg.scores };
     for (const r of done) {
       const s = scores[r.key] ?? { best: 0, runs: 0 };

@@ -105,7 +105,7 @@
         </form>
       </section>
     </main>
-    <footer id="status"><button id="terminalButton">Terminal</button><button id="gitButton" title="Changes and checkpoints"></button><span id="where"></span><span id="info"></span><span id="online" title="Your messages and the files the model reads are sent to this service"></span><span id="cost" title="What online models used in this conversation. An estimate from the prices in Model profiles"></span><button id="offline" aria-pressed="false"></button><button id="context" title="Summarize the conversation to free up context"></button><span id="release"></span></footer>
+    <footer id="status"><button id="terminalButton">Terminal</button><button id="gitButton" title="Changes and checkpoints"></button><span id="where"></span><span id="info"></span><span id="online" title="Your messages and the files the model reads are sent to this service"></span><span id="cost" title="What online models used in this conversation. An estimate from the prices in Model profiles"></span><button id="offline" aria-pressed="false"></button><button id="context" title="Summarize the conversation to free up context"></button><button id="update" hidden></button><span id="release"></span></footer>
     <section id="settings" class="sheet" aria-label="Settings" hidden>
       <div class="page">
         <header><h1>Settings</h1><button id="closeSettings">Done</button></header>
@@ -157,6 +157,19 @@
           <label for="setSandbox">Limits for commands the model runs</label><select id="setSandbox"><option value="off">None</option><option value="files">Can only write in this project</option><option value="local">Can only write in this project, no internet</option></select>
         </div>
         <p id="sandboxHint" class="hint"></p>
+        <h2>Download models</h2>
+        <p>Finds models in the GGUF format on Hugging Face. They are saved in <code id="modelDir"></code> and then appear in the model menu.</p>
+        <form id="hubForm"><label class="wide">Name of a model, or words to search for <input id="hubText" spellcheck="false" placeholder="qwen coder" /></label><button class="primary">Search</button></form>
+        <div id="hubState" class="hint" role="status"></div>
+        <div id="download" class="item" hidden><div class="about"><strong id="downloadName"></strong><progress id="downloadBar" max="1" value="0"></progress><small id="downloadState"></small></div><button id="downloadStop" type="button">Stop</button></div>
+        <div id="hubList" class="list"></div>
+        <h2>A model for each job</h2>
+        <p>Use a strong model to plan and a fast one for small things. A local model must be running. If the chosen one is not available, the model in the chat does the job. An online model gets the text it needs for that job.</p>
+        <div class="grid">
+          <label for="rolePlan">Makes the plan, when Plan is ticked</label><select id="rolePlan"></select>
+          <label for="roleEdit">Quick edits and commit messages</label><select id="roleEdit"></select>
+          <label for="roleSummary">Compacts long conversations</label><select id="roleSummary"></select>
+        </div>
         <h2>Model profiles</h2>
         <p>Give one model its own settings. They apply whenever you use that model, in every project. Empty fields follow the general settings.</p>
         <div class="grid">
@@ -193,11 +206,13 @@
           <label for="setContext">Context limit in tokens</label><input id="setContext" type="number" min="4096" step="1024" />
           <label for="setSteps">Most steps per request</label><input id="setSteps" type="number" min="1" />
           <label for="setCompact">Compact automatically when the context is nearly full</label><input id="setCompact" type="checkbox" />
+          <label for="setUpdates">Look for a new version of locode once a day. This asks GitHub and sends nothing about you</label><input id="setUpdates" type="checkbox" />
           <label for="setNotify">Notify me when the model finishes or needs me, while I am in another window</label><input id="setNotify" type="checkbox" />
           <label for="setComplete">Autocomplete while typing</label><input id="setComplete" type="checkbox" />
           <label for="setUrls">Chat server addresses, one per line</label><textarea id="setUrls" rows="3" spellcheck="false"></textarea>
           <label for="setModels">Folders with .gguf models, one per line</label><textarea id="setModels" rows="2" spellcheck="false"></textarea>
         </div>
+        <div class="actions"><button id="checkUpdate" type="button">Check for a new version now</button></div>
       </div>
     </section>
     <section id="find" class="sheet" aria-label="Search in project" hidden>
@@ -250,8 +265,14 @@
     <section id="compare" class="sheet" aria-label="Compare models" hidden>
       <div class="page">
         <header><h1>Compare models</h1><button id="closeCompare">Done</button></header>
-        <p>Send the same prompt to two to four models and see the answers side by side. Each model uses its own settings. Nothing is added to your chat, and your files are not changed.</p>
+        <div class="actions"><button id="modePrompt" aria-pressed="true">One prompt</button><button id="modeTests" aria-pressed="false">My test set</button></div>
+        <p id="promptHelp">Send the same prompt to two to four models and see the answers side by side. Each model uses its own settings. Nothing is added to your chat, and your files are not changed.</p>
         <textarea id="comparePrompt" rows="4" aria-label="Prompt" placeholder="A task you know well works best. @ adds a file"></textarea>
+        <div id="testArea" hidden>
+          <p>Save tasks from your own work and run them all on each model. An answer passes when it contains every line you expect. A line written as /text/ is a regular expression. Without expected lines, you read the answers yourself.</p>
+          <div id="testList"></div>
+          <div class="actions"><button id="testAdd">Add a task</button></div>
+        </div>
         <div id="compareModels" class="list"></div>
         <p id="compareMemory" class="warning" hidden></p>
         <div class="actions">

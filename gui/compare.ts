@@ -1,6 +1,6 @@
-import type { CompareRun } from "../src/compare.ts";
+import type { CompareRun, Task } from "../src/compare.ts";
 import { formatDuration } from "../src/format.ts";
-import type { ModelChoice } from "../src/session.ts";
+import type { ModelChoice, SettingsView } from "../src/session.ts";
 
 type Tools = { call<T = any>(name: string, ...args: unknown[]): Promise<T>; toast(text: string): void; markdown(text: string): HTMLElement[]; opened(): void };
 
@@ -19,6 +19,8 @@ export function createCompare({ call, toast, markdown, opened }: Tools) {
   let models: ModelChoice[] = [];
   let chosen = new Set<string>();
   let active = false;
+  let testing = false;
+  let tests: Task[] = [];
   let cards = new Map<string, { root: HTMLElement; draw(r: CompareRun, judged: string): void }>();
   const attempt = (work: Promise<unknown>) => void work.catch((e) => toast(e.message));
 
@@ -50,7 +52,9 @@ export function createCompare({ call, toast, markdown, opened }: Tools) {
     const b = $<HTMLButtonElement>("compareStart");
     b.textContent = active ? "Stop" : "Compare";
     b.classList.toggle("primary", !active);
-    b.disabled = !active && (chosen.size < 2 || !$<HTMLTextAreaElement>("comparePrompt").value.trim());
+    if (testing && !active) b.textContent = "Run the test set";
+    b.disabled = !active && (testing ? !chosen.size || !tests.length : chosen.size < 2 || !$<HTMLTextAreaElement>("comparePrompt").value.trim());
+    $<HTMLButtonElement>("modePrompt").disabled = $<HTMLButtonElement>("modeTests").disabled = $<HTMLButtonElement>("testAdd").disabled = active;
     $<HTMLInputElement>("compareRead").disabled = $<HTMLTextAreaElement>("comparePrompt").disabled = active;
   }
 
@@ -60,6 +64,104 @@ export function createCompare({ call, toast, markdown, opened }: Tools) {
     if (ids.join() !== [...chosen].join()) return;
     $("compareMemory").hidden = need <= total;
     $("compareMemory").textContent = `This may need about ${need} GB of memory and your computer has ${total} GB. It could become very slow. Choose a smaller model, or stop the one that is running.`;
+  }
+
+  /** Tasks are saved as soon as a field is left. Ones without a prompt stay on the page only. */
+  const save = () => attempt(call("changeSettings", { tests: tests.filter((t) => t.prompt.trim()) }));
+  function drawTests() {
+    $("testList").replaceChildren(
+      ...tests.map((t, i) => {
+        const box = el("div", "test");
+        const input = (tag: string, key: keyof Task, label: string, rows = 0) => {
+          const f = el(tag) as HTMLTextAreaElement;
+          f.value = t[key];
+          f.placeholder = label;
+          f.setAttribute("aria-label", label);
+          if (rows) f.rows = rows;
+          f.spellcheck = false;
+          f.onchange = () => {
+            t[key] = f.value;
+            save();
+            drawButton();
+          };
+          return f;
+        };
+        const remove = el("button", "", "Delete") as HTMLButtonElement;
+        remove.onclick = () => {
+          if (t.prompt.trim() && !confirm(`Delete the task "${t.name || t.prompt.slice(0, 40)}"?`)) return;
+          tests.splice(i, 1);
+          drawTests();
+          drawButton();
+          save();
+        };
+        const top = el("div", "findrow");
+        top.append(input("input", "name", `Task ${i + 1}`), remove);
+        box.append(top, input("textarea", "prompt", "Prompt. @ adds a file", 2), input("textarea", "expect", "Expected in the answer, one per line (optional)", 1));
+        return box;
+      }),
+    );
+  }
+  function setMode(on: boolean) {
+    testing = on;
+    $("modePrompt").setAttribute("aria-pressed", String(!on));
+    $("modeTests").setAttribute("aria-pressed", String(on));
+    $("promptHelp").hidden = $("comparePrompt").hidden = on;
+    $("testArea").hidden = !on;
+    drawButton();
+  }
+  $("modePrompt").onclick = () => setMode(false);
+  $("modeTests").onclick = () => setMode(true);
+  $("testAdd").onclick = () => {
+    tests.push({ name: "", prompt: "", expect: "" });
+    drawTests();
+    ($("testList").lastElementChild!.querySelector("input") as HTMLElement).focus();
+  };
+
+  let openCell = "";
+  /** One row for each task and one column for each model. */
+  function table(runs: CompareRun[], tasks: Task[]) {
+    const ids = [...new Set(runs.map((r) => r.id))];
+    const of = (id: string) => runs.filter((r) => r.id === id);
+    const t = el("table", "scores");
+    const head = el("tr");
+    head.append(el("th", "", "Task"), ...ids.map((id) => el("th", "", of(id)[0].label)));
+    t.append(head);
+    const seconds = (ms: number) => (ms < 10_000 ? `${(ms / 1000).toFixed(1)} s` : formatDuration(ms));
+    for (const [i, task] of tasks.entries()) {
+      const row = el("tr");
+      row.append(el("th", "", task.name));
+      for (const id of ids) {
+        const r = of(id)[i];
+        const cell = el("td");
+        const key = `${id} ${i}`;
+        const text = { waiting: "–", loading: "Loading…", running: r.activity || "Answering…", stopped: "Stopped", failed: "✗ Error", done: `${r.passed === null ? "Read" : r.passed ? "✓" : "✗"} ${seconds(r.totalMs)}` }[r.state];
+        const b = el("button", `${r.state === "failed" || r.passed === false ? "no" : r.passed ? "yes" : ""}${openCell === key ? " open" : ""}`, text) as HTMLButtonElement;
+        b.disabled = r.state !== "done" && r.state !== "failed";
+        b.onclick = () => {
+          openCell = openCell === key ? "" : key;
+          update(runs, active, "", tasks);
+        };
+        cell.append(b);
+        row.append(cell);
+      }
+      t.append(row);
+    }
+    const sum = el("tr");
+    sum.append(el("th", "", "Total"));
+    for (const id of ids) {
+      const mine = of(id).filter((r) => r.state === "done" || r.state === "failed");
+      const judged = mine.filter((r) => r.passed !== null);
+      const speeds = mine.filter((r) => r.speed);
+      sum.append(el("td", "", [judged.length ? `${judged.filter((r) => r.passed).length} of ${judged.length} passed` : "", mine.length ? seconds(mine.reduce((n, r) => n + r.totalMs, 0)) : "", speeds.length ? `${(speeds.reduce((n, r) => n + r.speed, 0) / speeds.length).toFixed(0)} tokens/s` : ""].filter(Boolean).join(" · ")));
+    }
+    t.append(sum);
+    const shown = runs.find((r) => `${r.id} ${r.task}` === openCell && (r.state === "done" || r.state === "failed"));
+    if (!shown) return [t];
+    const answer = el("article", "card");
+    const body = el("div", "answer");
+    body.append(...(shown.error ? [el("p", "error", shown.error)] : markdown(shown.text)));
+    answer.append(el("h3", "", `${shown.label}: ${tasks[shown.task].name}`), body);
+    return [t, answer];
   }
 
   function card(id: string) {
@@ -116,9 +218,17 @@ export function createCompare({ call, toast, markdown, opened }: Tools) {
     };
   }
 
-  function update(runs: CompareRun[], running: boolean, judged: string) {
+  function update(runs: CompareRun[], running: boolean, judged: string, tasks: Task[] | null = null) {
     const ended = active && !running;
     active = running;
+    $("compareResults").classList.toggle("wide", !!tasks);
+    if (tasks) {
+      cards.clear();
+      $("compareResults").replaceChildren(...table(runs, tasks));
+      if (ended) attempt(load());
+      return drawModels();
+    }
+    if (!cards.size) $("compareResults").replaceChildren();
     if (runs.some((r) => !cards.has(r.id)) || cards.size !== runs.length) {
       cards = new Map(runs.map((r) => [r.id, card(r.id)]));
       $("compareResults").replaceChildren(...[...cards.values()].map((c) => c.root));
@@ -141,13 +251,16 @@ export function createCompare({ call, toast, markdown, opened }: Tools) {
     if (active) return attempt(call("stop"));
     // Results appear in the order of the list.
     const ids = models.filter((m) => chosen.has(m.id)).map((m) => m.id);
+    if (testing) return attempt(call("runTests", ids, $<HTMLInputElement>("compareRead").checked));
     attempt(call("compare", ids, $<HTMLTextAreaElement>("comparePrompt").value, $<HTMLInputElement>("compareRead").checked));
   };
 
   async function show() {
     opened();
     $("compare").hidden = false;
-    $("comparePrompt").focus();
+    if (!testing) $("comparePrompt").focus();
+    tests = (await call<SettingsView>("settings")).tests;
+    drawTests();
     await load();
     if (!chosen.size) {
       const now = models.find((m) => m.active);

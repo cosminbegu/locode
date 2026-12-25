@@ -22,6 +22,9 @@ A desktop code editor made for AI models that run on your own computer, through 
 - **Long tasks.** Write the next message while the model works, and get a notification when it finishes or needs you.
 - **Cost counter** for online models, using the prices you enter.
 - **Model profiles and comparison.** Give each model its own instructions, temperature, context size and thinking. Send one prompt to up to four models, see the answers and speeds side by side, and keep score of which was best.
+- **Your own test set.** Save tasks from your work with the answers you expect, and run them all on each model.
+- **A model for each job.** One model can plan, another can do quick edits or compact long conversations.
+- **Model downloads.** Search Hugging Face for GGUF models in Settings, see which fit in memory, and download them with a check for damage.
 - **Other model services.** Connect any service with an OpenAI-compatible API, such as DeepSeek, GLM or OpenRouter, or a server on your network. The status bar shows when a conversation goes to an online service.
 - **Your own instructions.** Keep several sets of instructions for the model and switch between them with `/prompt`. They are sent with every request.
 - **MCP servers and plugins.** Add MCP servers by command or web address, and use the commands, skills and MCP servers of Claude Code plugins. Plugin hooks and agents are not supported, and neither are MCP servers that need a browser sign-in.
@@ -86,7 +89,9 @@ Checkpoints leave out files that Git ignores and files over 20 MB.
 
 MCP servers you add yourself start with the app. Servers that come with a project or a plugin stay off until you switch them on, because starting one runs a program on your computer. Tokens and API keys you enter are stored as plain text in the settings file, which only your user account can read. To keep an API key out of that file, enter `${NAME}` and set an environment variable with that name.
 
-With an online model service, your messages and every file the model reads are sent to that company. locode never switches from a local model to an online one by itself.
+With an online model service, your messages and every file the model reads are sent to that company. locode never switches from a local model to an online one by itself. If you choose an online model for a job in Settings, such as making plans, it gets the text for that job even while the chat uses a local model.
+
+Searching for models contacts huggingface.co. Checking for a new version contacts GitHub, and the daily check is off until you turn it on.
 
 ## Development
 

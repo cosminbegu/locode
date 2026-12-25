@@ -3,8 +3,10 @@ import { existsSync, type FSWatcher, readFileSync, realpathSync, watch, writeFil
 import { homedir } from "node:os";
 import { join, parse, resolve } from "node:path";
 import { app, BrowserWindow, dialog, ipcMain, Menu, type MenuItemConstructorOptions, net, protocol, shell, Notification, powerSaveBlocker } from "electron";
+import { network } from "../src/services.ts";
 import { readDocument } from "../src/documents.ts";
 import { formatDuration } from "../src/format.ts";
+import { findUpdate } from "../src/updates.ts";
 import { pathToFileURL } from "node:url";
 import { loadConfig } from "../src/config.ts";
 import { resolveInside } from "../src/tools.ts";
@@ -212,6 +214,16 @@ const handlers: Record<string, (...args: any[]) => unknown> = {
   quickEdit: (q) => need().quickEdit(q),
   stopQuickEdit: () => session?.stopQuickEdit(),
   readDocument: (name, bytes) => readDocument(String(name), new Uint8Array(bytes)),
+  runTests: (ids, canRead) => need().runTests((ids as unknown[]).map(String), canRead === true),
+  findModels: (q) => need().findModels(String(q)),
+  modelVersions: (id) => need().modelVersions(String(id)),
+  downloadModel: (id, name, size) => need().downloadModel(String(id), String(name), Number(size)),
+  stopDownload: () => session?.stopDownload(),
+  checkUpdate: () => findUpdate(app.getVersion()),
+  openRelease: async () => {
+    const u = await findUpdate(app.getVersion());
+    if (u) await shell.openExternal(u.url);
+  },
   planFirst: (on) => need().setPlanFirst(on === true),
   offline: (on) => need().setOffline(on === true),
   changeProject: (patch) => need().changeProject(Object(patch)),
@@ -336,6 +348,13 @@ else {
     buildMenu();
     await loadShellPath();
     await createWindow();
+    const look = async () => {
+      if (!loadConfig().checkUpdates || network.offline) return;
+      const update = await findUpdate(app.getVersion()).catch(() => null);
+      if (update) win?.webContents.send("event", { type: "update", version: update.version });
+    };
+    setTimeout(look, 5000);
+    setInterval(look, 24 * 3600_000);
   });
   app.on("window-all-closed", () => app.quit());
   app.on("will-quit", () => {

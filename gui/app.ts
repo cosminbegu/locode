@@ -1210,6 +1210,7 @@ $("model").onclick = () => run(chooseModel());
 $("think").onchange = () => run(call("thinking", $<HTMLInputElement>("think").checked));
 $("plan").onchange = () => run(call("planFirst", $<HTMLInputElement>("plan").checked));
 $("gitButton").onclick = commands.git;
+$("update").onclick = () => run(call("openRelease"));
 $("offline").onclick = () => run(call("offline", !status?.offline));
 $("swap").onclick = commands.swapSides;
 $("newFile").onclick = commands.newFile;
@@ -1222,7 +1223,7 @@ $("undo").onclick = commands.undoTurn;
 $("new").onclick = commands.newChat;
 $("install").onclick = () => run(call("setup"));
 
-bridge.onEvent((e: SessionEvent | TerminalEvent | { type: "opened"; root: string }) => {
+bridge.onEvent((e: SessionEvent | TerminalEvent | { type: "opened"; root: string } | { type: "update"; version: string }) => {
   switch (e.type) {
     case "opened": {
       for (const t of tabs) {
@@ -1276,7 +1277,13 @@ bridge.onEvent((e: SessionEvent | TerminalEvent | { type: "opened"; root: string
       $("gitButton").textContent = e.repo ? `${e.branch}${e.changes ? ` · ${e.changes} changed` : ""}` : "Checkpoints";
       return gitPage.changed();
     case "compare":
-      return comparison.update(e.runs, e.active, e.judged);
+      return comparison.update(e.runs, e.active, e.judged, e.tasks);
+    case "download":
+      return settings.download(e.download);
+    case "update":
+      $("update").hidden = false;
+      $("update").textContent = `Version ${e.version} is available`;
+      return;
     case "extensions":
       return settings.update(e.extensions);
     case "disk":

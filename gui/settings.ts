@@ -1,4 +1,5 @@
-import { usageText } from "../src/format.ts";
+import type { Download } from "../src/downloads.ts";
+import { formatDuration, usageText } from "../src/format.ts";
 import { scoreText } from "./compare.ts";
 import type { Extensions, ModelChoice, SettingsView } from "../src/session.ts";
 
@@ -51,7 +52,7 @@ export function createSettings({ call, toast, pick, opened, chooseModel, openFil
       const v = $<HTMLInputElement>(f.id).value;
       attempt(() => call("changeSettings", { [f.key]: f.list ? lines(v) : Number(v) }).then(() => refresh()));
     };
-  for (const [id, key] of [["setCompact", "autoCompact"], ["setComplete", "autocomplete"], ["setNotify", "notify"]] as const) $(id).onchange = () => attempt(() => call("changeSettings", { [key]: $<HTMLInputElement>(id).checked }));
+  for (const [id, key] of [["setCompact", "autoCompact"], ["setComplete", "autocomplete"], ["setNotify", "notify"], ["setUpdates", "checkUpdates"]] as const) $(id).onchange = () => attempt(() => call("changeSettings", { [key]: $<HTMLInputElement>(id).checked }));
 
   const PRESETS: [string, string][] = [
     ["Other", ""],
@@ -191,6 +192,68 @@ export function createSettings({ call, toast, pick, opened, chooseModel, openFil
     );
     $<HTMLSelectElement>(id).value = value;
   };
+  const ROLES = [["rolePlan", "plan"], ["roleEdit", "edit"], ["roleSummary", "summary"]] as const;
+  function drawRoles() {
+    // Models that would have to be loaded first cannot take over a job.
+    const ready = new Map(known.filter((m) => !m.gb).map((m) => [m.key, `${m.label}${m.online ? ` (online, ${m.key.split("|")[0]})` : ""}`]));
+    for (const [id, role] of ROLES) {
+      const now = view!.roles[role] ?? "";
+      options(id, [["", "The model in the chat"], ...ready, ...(now && !ready.has(now) ? [[now, `${now.slice(now.indexOf("|") + 1)} (not available now)`] as [string, string]] : [])], now);
+    }
+  }
+  for (const [id] of ROLES) $(id).onchange = () => change({ roles: Object.fromEntries(ROLES.map(([i, r]) => [r, field(i).value])) });
+
+  const size = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math.ceil(n / 1e6)} MB`);
+  async function showVersions(id: string) {
+    $("hubState").textContent = "Reading the list of versions…";
+    const v = await call<{ files: { name: string; size: number; fits: boolean }[]; dir: string; memory: number }>("modelVersions", id);
+    $("hubState").textContent = v.files.length ? `Versions of ${id}. Larger ones are more accurate and slower. Q4_K_M is a good start.` : `${id} has no file that locode can use.`;
+    $("hubList").replaceChildren(
+      ...v.files.map((f) => {
+        const row = el("div", "item");
+        const about = el("div", "about");
+        about.append(el("strong", "", f.name), el("small", f.fits ? "" : "failed", `${size(f.size)}${f.fits ? "" : ` · too large for the ${v.memory} GB of memory in this computer`}`));
+        row.append(
+          about,
+          button("Download", async () => {
+            if (!f.fits && !confirm(`${f.name} probably does not fit in memory. Download it anyway?`)) return;
+            // Progress arrives as events, so this must not hold the button.
+            attempt(() => call("downloadModel", id, f.name, f.size));
+          }),
+        );
+        return row;
+      }),
+    );
+  }
+  $("hubForm").onsubmit = (e) => {
+    e.preventDefault();
+    const text = field("hubText").value.trim().replace(/^https:\/\/huggingface\.co\//, "");
+    if (!text) return;
+    $("hubState").textContent = "Searching…";
+    $("hubList").replaceChildren();
+    call<{ id: string; downloads: number; likes: number }[]>("findModels", text.split("/").slice(0, 2).join("/"))
+      .then((found) => {
+        $("hubState").textContent = found.length ? "Anyone can publish models there, so prefer well-known names. The most downloaded come first." : "Nothing was found.";
+        $("hubList").replaceChildren(
+          ...found.map((m) => {
+            const row = el("div", "item");
+            const about = el("div", "about");
+            about.append(el("strong", "", m.id), el("small", "", `${m.downloads.toLocaleString()} downloads · ${m.likes.toLocaleString()} likes`));
+            row.append(about, button("Versions", () => showVersions(m.id)));
+            return row;
+          }),
+        );
+      })
+      .catch((e) => ($("hubState").textContent = e.message));
+  };
+  $("downloadStop").onclick = () => attempt(() => call("stopDownload"));
+  $("checkUpdate").onclick = () =>
+    attempt(async () => {
+      const u = await call<{ version: string } | null>("checkUpdate");
+      if (!u) toast("You have the latest version.");
+      else if (confirm(`Version ${u.version} is available. Open the download page?`)) await call("openRelease");
+    });
+
   function drawProfile() {
     const saved = Object.keys(view!.profiles);
     const names = new Map(known.map((m) => [m.key, m.key.startsWith("local|") ? m.label : `${m.label} (${m.key.split("|")[0]})`]));
@@ -247,6 +310,9 @@ export function createSettings({ call, toast, pick, opened, chooseModel, openFil
     $<HTMLInputElement>("setCompact").checked = view.autoCompact;
     $<HTMLInputElement>("setComplete").checked = view.autocomplete;
     $<HTMLInputElement>("setNotify").checked = view.notify;
+    $<HTMLInputElement>("setUpdates").checked = view.checkUpdates;
+    drawRoles();
+    $("modelDir").textContent = view.modelDirs.find((d) => /[\\/]models$/.test(d)) ?? view.modelDirs[0] ?? "";
     if (rejected || !$("promptEdit").contains(document.activeElement)) drawPrompts();
     drawProject();
     drawProfile();
@@ -393,6 +459,25 @@ export function createSettings({ call, toast, pick, opened, chooseModel, openFil
     update(e: Extensions) {
       extensions = e;
       drawExtensions();
+    },
+    download(d: Download) {
+      $("download").hidden = false;
+      $("downloadName").textContent = d.name;
+      $<HTMLProgressElement>("downloadBar").value = d.done / d.total;
+      $("downloadStop").hidden = d.state !== "running" && d.state !== "checking";
+      const left = d.perSecond ? (d.total - d.done) / d.perSecond : 0;
+      $("downloadState").className = d.state === "failed" ? "failed" : d.state === "done" ? "ready" : "";
+      $("downloadState").textContent = {
+        running: `${size(d.done)} of ${size(d.total)}${d.perSecond ? ` · ${size(d.perSecond)} per second · ${formatDuration(left * 1000)} left` : ""}`,
+        checking: "Checking the part that is already here…",
+        done: "Downloaded and verified. Choose it in the model menu above the chat.",
+        stopped: "Stopped. Download it again to continue where it stopped.",
+        failed: d.error,
+      }[d.state];
+      if (d.state === "done") {
+        toast(`${d.name} is ready.`);
+        void refresh();
+      } else if (d.state === "failed") toast(d.error);
     },
     backup: (text: string) => void ($("backupState").textContent = text),
     get commands() {
