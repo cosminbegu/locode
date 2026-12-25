@@ -15,7 +15,10 @@ import { formatDuration } from "./format.ts";
 import { type Change, Git, type GitView } from "./git.ts";
 import { McpHub, parseServers, type ServerConfig, type ServerEntry, type ServerInfo } from "./mcp.ts";
 import { type Command, expandCommand, findPlugins, installPlugin, loadPlugins, type Plugin, projectCommands, readSkill, removePlugin } from "./plugins.ts";
-import { type Backend, chat, type FimTarget, infill, type Message, probe, type ToolCall } from "./llm.ts";
+import { isDocument, readDocument } from "./documents.ts";
+import { type FindOptions, type FindResult, find, replaceIn } from "./find.ts";
+import { addUsage, monthUsage, noUsage, recordUsage, type Usage } from "./usage.ts";
+import { type Backend, chat, type FimTarget, infill, meter, type Message, probe, type ToolCall } from "./llm.ts";
 import { CodeIndex, listEmptyFolders, listFiles } from "./search.ts";
 import { checkProfile, keyOf, type Profile, profileKey, type Score } from "./profiles.ts";
 import { sandboxAvailable } from "./sandbox.ts";
@@ -58,9 +61,11 @@ export type Status = {
   prompt: string;
   offline: boolean;
   planFirst: boolean;
+  /** What online models used in this conversation. */
+  usage: Usage;
 };
 export type Extensions = { commands: { name: string; description: string }[]; servers: ServerInfo[]; plugins: { name: string; description: string; version: string; enabled: boolean; summary: string; problem: string }[] };
-export type SettingsView = Pick<Config, "contextLimit" | "maxSteps" | "autoCompact" | "autocomplete" | "backupDir" | "chatUrls" | "modelDirs" | "prompts" | "activePrompt" | "browserAuto" | "sandbox"> & { sandboxAvailable: boolean; project: { check: string; checkOn: boolean; scope: string; rules: number }; googleDrive: string[]; conversationsDir: string; services: { name: string; url: string; models: string[]; hasKey: boolean }[]; profiles: Record<string, Profile>; current: string };
+export type SettingsView = Pick<Config, "contextLimit" | "maxSteps" | "autoCompact" | "autocomplete" | "backupDir" | "chatUrls" | "modelDirs" | "prompts" | "activePrompt" | "browserAuto" | "sandbox" | "notify"> & { usage: { key: string; usage: Usage }[];  sandboxAvailable: boolean; project: { check: string; checkOn: boolean; scope: string; rules: number }; googleDrive: string[]; conversationsDir: string; services: { name: string; url: string; models: string[]; hasKey: boolean }[]; profiles: Record<string, Profile>; current: string };
 export type SessionEvent =
   | { type: "entry"; entry: Entry }
   | { type: "entries"; entries: Entry[] }
@@ -75,6 +80,19 @@ export type SessionEvent =
   | { type: "approvalDone" };
 export type ModelChoice = { id: string; label: string; detail: string; active: boolean; key: string; online: boolean; /** Size of a model that must be loaded first. */ gb: number; score?: Score };
 export type OpenEditor = { path: string; line: number; lineText: string } | null;
+
+/** Models often wrap code in extra marks even when asked not to. */
+export function cleanEdit(reply: string, old: string): string {
+  let t = reply.replace(/<think>[\s\S]*?<\/think>/g, "").replace(/\r\n/g, "\n");
+  t = t.match(/<change>\n?([\s\S]*?)\n?<\/change>/)?.[1] ?? t;
+  const fence = t.match(/^\s*```[^\n]*\n([\s\S]*?)\n?```\s*$/) ?? (/```/.test(old) ? null : t.match(/```[^\n]*\n([\s\S]*?)\n?```/));
+  t = (fence ? fence[1] : t).replace(/^\n+|\s+$/g, "");
+  // Some models drop the indentation of the first line only.
+  const indent = old.match(/^[ \t]*/)![0];
+  const [first, ...rest] = t.split("\n");
+  if (indent && first && !/^\s/.test(first) && (!rest.some((l) => l.trim()) || rest.some((l) => l.startsWith(indent)))) t = indent + t;
+  return t;
+}
 
 const newConversation = () => ({ id: randomUUID() as string, title: "", created: Date.now(), updated: Date.now() });
 
@@ -115,6 +133,9 @@ export class Session {
   private pointsProblem = "";
   private repo: Git;
   private activity: ActivityLog;
+  private usage = noUsage();
+  private quick: AbortController | null = null;
+  private finding: AbortController | null = null;
   /** How the action being carried out was allowed. */
   private permission = "";
   private unsaved = new Map<string, string>();
@@ -140,6 +161,13 @@ export class Session {
     this.repo = new Git(root);
     this.activity = new ActivityLog(root);
     network.offline = this.browser.localOnly = this.cfg.offline;
+    meter.onUsage = (b, tokensIn, tokensOut) => {
+      if (this.closed || b.kind !== "openai" || isPrivate(b.url)) return;
+      const price = this.cfg.profiles[keyOf(b)]?.price ?? b.price;
+      this.usage = addUsage(this.usage, tokensIn, tokensOut, price);
+      recordUsage(keyOf(b), tokensIn, tokensOut, price);
+      this.status();
+    };
   }
 
   async start() {
@@ -169,6 +197,7 @@ export class Session {
     this.running?.abort();
     this.answer(false);
     this.fimRequest?.abort();
+    this.quick?.abort();
     this.save();
     if (this.backupPending) this.backupNow();
     this.closed = true;
@@ -207,6 +236,7 @@ export class Session {
           prompt: this.prompt()?.name ?? "",
           offline: this.cfg.offline,
           planFirst: !!this.choices.planFirst,
+          usage: this.usage,
         },
       });
     }, 50);
@@ -287,7 +317,7 @@ export class Session {
     this.conversation.title ||= this.titleFrom(this.entries);
     this.conversation.updated = Date.now();
     try {
-      this.store.save({ version: 1, ...this.conversation, root: this.root, entries: this.entries.slice(-3000), messages });
+      this.store.save({ version: 1, ...this.conversation, root: this.root, entries: this.entries.slice(-3000), messages, usage: this.usage });
       this.storeProblem = "";
       this.backupPending = !!this.cfg.backupDir;
     } catch (e) {
@@ -344,6 +374,7 @@ export class Session {
     this.conversation = { id: c.id, title: c.title, created: c.created, updated: c.updated };
     this.entries = c.entries.map((e) => ({ ...e, id: this.nextId++, ...(e.state === "running" ? { state: "failed" as const } : {}) }));
     this.restored = c.messages;
+    this.usage = c.usage ?? noUsage();
     this.undoSteps = [];
     this.shellNotes = [];
     if (this.agent) {
@@ -400,8 +431,8 @@ export class Session {
   // ---- settings ----
 
   settings(): SettingsView {
-    const { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, browserAuto, sandbox } = this.cfg;
-    return { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, browserAuto, sandbox, sandboxAvailable, project: { check: this.choices.check ?? suggestCheck(this.root), checkOn: !this.choices.checkOff, scope: this.scopeText(), rules: parseScope(this.scopeText()).rules.length }, googleDrive: googleDriveFolders(), conversationsDir: join(this.root, ".locode", "conversations"), // The keys stay out of the window.
+    const { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, browserAuto, sandbox, notify } = this.cfg;
+    return { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, browserAuto, sandbox, notify, usage: monthUsage(), sandboxAvailable, project: { check: this.choices.check ?? suggestCheck(this.root), checkOn: !this.choices.checkOff, scope: this.scopeText(), rules: parseScope(this.scopeText()).rules.length }, googleDrive: googleDriveFolders(), conversationsDir: join(this.root, ".locode", "conversations"), // The keys stay out of the window.
       services: this.cfg.services.map((s) => ({ name: s.name, url: s.url, models: s.models.map((m) => m.id), hasKey: !!s.key })), profiles: this.cfg.profiles, current: this.agent ? keyOf(this.agent.backend) : "" };
   }
 
@@ -420,6 +451,7 @@ export class Session {
     if ("contextLimit" in patch) next.contextLimit = number(patch.contextLimit, 4096, 2_000_000, "The context limit");
     if ("maxSteps" in patch) next.maxSteps = number(patch.maxSteps, 1, 1000, "The step limit");
     if ("autoCompact" in patch) next.autoCompact = patch.autoCompact === true;
+    if ("notify" in patch) next.notify = patch.notify === true;
     if ("autocomplete" in patch) next.autocomplete = patch.autocomplete === true;
     if ("chatUrls" in patch) next.chatUrls = urls(patch.chatUrls);
     if ("modelDirs" in patch) next.modelDirs = (patch.modelDirs as unknown[]).map(String);
@@ -660,6 +692,7 @@ export class Session {
   }
 
   readFile(path: string): { text: string; mtime: number } {
+    if (isDocument(path)) throw new Error("This document cannot be edited here. Drag it to the chat, and the model can read it.");
     const abs = resolveInside(this.root, path);
     const st = statSync(abs);
     if (st.size > 20_000_000) throw new Error("This file is too large to open.");
@@ -855,6 +888,54 @@ export class Session {
     return r.code === 0 || r.note || r.code === 127 ? "" : output;
   }
 
+  // ---- search and quick edit ----
+
+  async find(o: FindOptions): Promise<FindResult> {
+    this.finding?.abort();
+    const ctl = (this.finding = new AbortController());
+    return find(this.root, this.files, o, ctl.signal);
+  }
+
+  async replace(o: FindOptions, replacement: string, paths: string[]): Promise<{ count: number; files: number }> {
+    this.idle();
+    const known = new Set(this.files);
+    const changes = paths.filter((p) => known.has(p)).flatMap((path) => {
+      const r = replaceIn(this.root, path, o, replacement);
+      return r ? [{ path, ...r }] : [];
+    });
+    if (!changes.length) throw new Error("There was nothing to replace.");
+    await this.checkpoint(`Before replacing "${o.query}"`);
+    if (this.pointsProblem && changes.length > 1) throw new Error(`Nothing was replaced, because no checkpoint could be made first: ${this.pointsProblem}`);
+    for (const c of changes) this.put(resolveInside(this.root, c.path), c.text);
+    const count = changes.reduce((n, c) => n + c.count, 0);
+    this.activity.add({ by: "you", what: "Replaced text", detail: `${o.query} → ${replacement}`, result: `${count} in ${changes.length} files`, allowed: "", model: "" });
+    void this.index.update(this.files);
+    return { count, files: changes.length };
+  }
+
+  /** Rewrites some lines as asked. The caller shows the result, and nothing is saved here. */
+  async quickEdit(q: { path: string; before: string; lines: string; after: string; request: string }): Promise<string> {
+    if (this.running) throw new Error("Wait until the model has finished, or press Stop.");
+    if (!this.agent) throw new Error("Choose a model first.");
+    if (!q.request.trim()) throw new Error("Say what should change.");
+    const b = this.agent.backend;
+    if (q.lines.length > this.agent.window * 1.2) throw new Error("This selection is too long for the model. Select fewer lines.");
+    this.quick?.abort();
+    const ctl = (this.quick = new AbortController());
+    const around = Math.min(6000, this.agent.window);
+    const r = await chat(b, [
+      { role: "system", content: ["You edit code. You get part of a file with the lines to change between <change> and </change>. Reply only with the new version of those lines, in full, with the same indentation. No explanation, no code fence, and do not repeat the lines around them.", this.prompt()?.text.trim() && `The user also wants: ${this.prompt()!.text.trim()}`].filter(Boolean).join("\n\n") },
+      { role: "user", content: `File ${q.path}:\n\n${q.before.slice(-around)}\n<change>\n${q.lines}\n</change>\n${q.after.slice(0, around)}\n\nWhat to do: ${q.request}` },
+    ], { thinking: false, temperature: this.profile(b).temperature, maxTokens: Math.min(8192, Math.ceil(q.lines.length / 2) + 2000), numCtx: this.agent.window, signal: ctl.signal });
+    ctl.signal.throwIfAborted();
+    if (r.truncated) throw new Error("The new version was too long and got cut off, so nothing was changed. Select fewer lines.");
+    return cleanEdit(r.content, q.lines);
+  }
+
+  stopQuickEdit() {
+    this.quick?.abort();
+  }
+
   // ---- checkpoints and Git ----
 
   private async checkpoint(label: string) {
@@ -971,11 +1052,12 @@ export class Session {
   }
 
   /** Reads the files mentioned with @. */
-  private mentions(input: string, problem: (text: string) => void): string[] {
+  private async mentions(input: string, problem: (text: string) => void): Promise<string[]> {
     const parts: string[] = [];
     for (const m of input.matchAll(/(?:^|\s)@([^\s:]+)(?::(\d+)(?:-(\d+))?)?/g)) {
       try {
-        const text = this.current(resolveInside(this.root, m[1]));
+        const abs = resolveInside(this.root, m[1]);
+        const text = isDocument(m[1]) && existsSync(abs) ? await readDocument(m[1], readFileSync(abs)) : this.current(abs);
         if (text === null) {
           problem(`@${m[1]} was not found, so it was not attached.`);
           continue;
@@ -1000,7 +1082,7 @@ export class Session {
       if (a.text!.length > room) this.add("notice", `${a.name} is too long for this model, so its middle part was left out.`);
       parts.push(`Attached file ${a.name}:\n${clip(a.text!, room)}`);
     }
-    parts.push(...this.mentions(input, (t) => this.add("notice", t)));
+    parts.push(...(await this.mentions(input, (t) => this.add("notice", t))));
     if (editor) parts.push(`The user has ${editor.path} open, with the cursor on line ${editor.line}: ${editor.lineText.trim().slice(0, 200)}`);
     if (input.split(/\s+/).length > 3) {
       const hits = await this.index.search(input, 5).catch(() => []);
@@ -1200,6 +1282,7 @@ export class Session {
     this.undoSteps = [];
     this.shellNotes = [];
     this.conversation = newConversation();
+    this.usage = noUsage();
     this.emit({ type: "entries", entries: [] });
     this.status();
   }
@@ -1280,7 +1363,7 @@ export class Session {
       const live = await this.servers.backends();
       const files = findGgufs(this.cfg.modelDirs);
       const problems: string[] = [];
-      const attached = this.mentions(prompt, (t) => problems.push(t));
+      const attached = await this.mentions(prompt, (t) => problems.push(t));
       if (problems.length) throw new Error(problems.join(" "));
       const contestants = ids.map((id): Contestant => {
         const m = choices.find((x) => x.id === id);

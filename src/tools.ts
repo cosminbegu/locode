@@ -2,6 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Browser } from "./browser.ts";
+import { isDocument, readDocument } from "./documents.ts";
 import { applyEdit } from "./edit.ts";
 import type { ToolSpec } from "./llm.ts";
 import { sandboxed, type SandboxMode } from "./sandbox.ts";
@@ -57,7 +58,7 @@ const spec = (name: string, description: string, properties: Record<string, any>
 
 export const TOOL_SPECS: ToolSpec[] = [
   spec("list_files", "List project files. Optionally only paths containing the filter text.", { filter: str }, []),
-  spec("read_file", "Read a file with line numbers. Reads up to 400 lines from start_line.", { path: str, start_line: int }, ["path"]),
+  spec("read_file", "Read a file with line numbers. Reads up to 400 lines from start_line. Also reads the text of PDF, Word, Excel and PowerPoint files.", { path: str, start_line: int }, ["path"]),
   spec("search_text", "Find an exact text or regular expression in project files. Returns path:line matches.", { pattern: str, path_filter: str }, ["pattern"]),
   spec("search_code", "Find code by meaning, for example 'where is login handled'. Returns the most relevant snippets.", { query: str }, ["query"]),
   spec(
@@ -190,6 +191,8 @@ export async function runTool(name: string, args: Record<string, any>, ctx: Tool
     return { abs, rel: relative(realpathSync(ctx.root), abs).replaceAll(sep, "/") || "." };
   };
 
+  if ((name === "edit_file" || name === "write_file") && isDocument(args.path)) throw new ToolError("This kind of document can only be read. Write a text file, or use a script to create it.");
+
   switch (name) {
     case "list_files": {
       const filter = String(args.filter ?? "").toLowerCase().replace(/^\.?\/|\*+/g, "");
@@ -198,7 +201,7 @@ export async function runTool(name: string, args: Record<string, any>, ctx: Tool
     }
     case "read_file": {
       const { abs, rel } = open();
-      const text = ctx.files.read(abs);
+      const text = isDocument(rel) && existsSync(abs) ? await readDocument(rel, readFileSync(abs)) : ctx.files.read(abs);
       if (text === null) {
         const name = rel.split("/").pop()!.toLowerCase();
         const near = (await listFiles(ctx.root)).filter((f) => f.toLowerCase().endsWith(name)).slice(0, 5);
@@ -224,7 +227,7 @@ export async function runTool(name: string, args: Record<string, any>, ctx: Tool
       const filter = String(args.path_filter ?? "").replace(/^\.?\/|\*+/g, "");
       const out: string[] = [];
       for (const f of await listFiles(ctx.root)) {
-        if (!f.includes(filter)) continue;
+        if (!f.includes(filter) || isDocument(f)) continue;
         let buf: Buffer;
         try {
           buf = readFileSync(join(ctx.root, f));

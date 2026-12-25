@@ -1,3 +1,4 @@
+import { usageText } from "../src/format.ts";
 import { scoreText } from "./compare.ts";
 import type { Extensions, ModelChoice, SettingsView } from "../src/session.ts";
 
@@ -50,7 +51,7 @@ export function createSettings({ call, toast, pick, opened, chooseModel, openFil
       const v = $<HTMLInputElement>(f.id).value;
       attempt(() => call("changeSettings", { [f.key]: f.list ? lines(v) : Number(v) }).then(() => refresh()));
     };
-  for (const [id, key] of [["setCompact", "autoCompact"], ["setComplete", "autocomplete"]] as const) $(id).onchange = () => attempt(() => call("changeSettings", { [key]: $<HTMLInputElement>(id).checked }));
+  for (const [id, key] of [["setCompact", "autoCompact"], ["setComplete", "autocomplete"], ["setNotify", "notify"]] as const) $(id).onchange = () => attempt(() => call("changeSettings", { [key]: $<HTMLInputElement>(id).checked }));
 
   const PRESETS: [string, string][] = [
     ["Other", ""],
@@ -203,6 +204,18 @@ export function createSettings({ call, toast, pick, opened, chooseModel, openFil
     field("profileThink").value = p.thinking === undefined ? "" : p.thinking ? "yes" : "no";
     field("profileTemperature").value = String(p.temperature ?? "");
     field("profileContext").value = String(p.context ?? "");
+    field("profilePriceIn").value = String(p.price?.in ?? "");
+    field("profilePriceOut").value = String(p.price?.out ?? "");
+    $("usageList").replaceChildren(
+      ...(view!.usage.length ? [] : [el("p", "hint", "Nothing was sent to online models this month.")]),
+      ...view!.usage.map(({ key, usage }) => {
+        const row = el("div", "item");
+        const about = el("div", "about");
+        about.append(el("strong", "", key.split("|").reverse().join(" · ")), el("small", "", usageText(usage)));
+        row.append(about);
+        return row;
+      }),
+    );
     const score = known.find((m) => m.key === profileKey)?.score;
     $("profileScore").textContent = score ? `In your comparisons: ${scoreText(score)}.` : "";
   }
@@ -210,7 +223,7 @@ export function createSettings({ call, toast, pick, opened, chooseModel, openFil
     profileKey = field("profileModel").value;
     drawProfile();
   };
-  for (const id of ["profilePrompt", "profileThink", "profileTemperature", "profileContext"])
+  for (const id of ["profilePrompt", "profileThink", "profileTemperature", "profileContext", "profilePriceIn", "profilePriceOut"])
     $(id).onchange = () => {
       const [prompt, think] = [field("profilePrompt").value, field("profileThink").value];
       attempt(() =>
@@ -219,6 +232,8 @@ export function createSettings({ call, toast, pick, opened, chooseModel, openFil
           ...(think ? { thinking: think === "yes" } : {}),
           temperature: field("profileTemperature").value,
           context: field("profileContext").value,
+          priceIn: field("profilePriceIn").value,
+          priceOut: field("profilePriceOut").value,
         }).then(() => refresh(true)),
       );
     };
@@ -231,6 +246,7 @@ export function createSettings({ call, toast, pick, opened, chooseModel, openFil
     for (const f of FIELDS) if (rejected || document.activeElement !== $(f.id)) $<HTMLInputElement>(f.id).value = f.list ? (view[f.key] as string[]).join("\n") : String(view[f.key]);
     $<HTMLInputElement>("setCompact").checked = view.autoCompact;
     $<HTMLInputElement>("setComplete").checked = view.autocomplete;
+    $<HTMLInputElement>("setNotify").checked = view.notify;
     if (rejected || !$("promptEdit").contains(document.activeElement)) drawPrompts();
     drawProject();
     drawProfile();
@@ -369,7 +385,7 @@ export function createSettings({ call, toast, pick, opened, chooseModel, openFil
     $("settings").hidden = true;
   }
   $("closeSettings").onclick = hide;
-  $("settings").onkeydown = (e) => e.key === "Escape" && hide();
+  $("settings").onkeydown = (e) => void (e.key === "Escape" && hide());
 
   return {
     show,

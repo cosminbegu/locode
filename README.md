@@ -16,6 +16,11 @@ A desktop code editor made for AI models that run on your own computer, through 
 - **Plan first.** Tick **Plan** and the model shows its steps, which you can edit, before it changes anything.
 - **Automatic checks.** After the model changes files, locode runs your project's check and sends any errors back to it.
 - **For security work.** List the systems you may test, limit what commands can do (macOS), switch everything online off with one button, and export a report of what was done.
+- **Quick edit.** Select lines, press Cmd+K (Ctrl+K on Windows), say what to change, then keep or undo the result.
+- **Search and replace** in the whole project, with a checkpoint before anything is replaced.
+- **PDF, Word, Excel and PowerPoint files** can be dropped into the chat. The model reads their text, not their pictures.
+- **Long tasks.** Write the next message while the model works, and get a notification when it finishes or needs you.
+- **Cost counter** for online models, using the prices you enter.
 - **Model profiles and comparison.** Give each model its own instructions, temperature, context size and thinking. Send one prompt to up to four models, see the answers and speeds side by side, and keep score of which was best.
 - **Other model services.** Connect any service with an OpenAI-compatible API, such as DeepSeek, GLM or OpenRouter, or a server on your network. The status bar shows when a conversation goes to an online service.
 - **Your own instructions.** Keep several sets of instructions for the model and switch between them with `/prompt`. They are sent with every request.

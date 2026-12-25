@@ -217,3 +217,21 @@ label.item { cursor: pointer; }
 .columns .main { min-width: 0; position: relative; }
 #gitDiff { position: absolute; inset: 0; }
 #gitNote { padding: 24px; color: var(--muted); }
+#quickButton { margin-left: 8px; flex: none; color: var(--accent); }
+#quick { display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: var(--raised); flex: none; }
+#quickText { flex: 1; min-width: 0; }
+.quick-lines { background: rgb(122 162 247 / 0.14); }
+.quick-new { background: rgb(140 207 126 / 0.16); }
+.quick-old { margin: 0; overflow: auto; font-family: Menlo, Monaco, "Courier New", monospace; background: rgb(238 128 128 / 0.16); color: var(--text); white-space: pre; }
+#queued { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 10px 0; }
+.findrow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-bottom: 10px; }
+.findrow input:not([type="checkbox"]) { flex: 1; min-width: 140px; }
+.check { display: flex; align-items: center; gap: 6px; }
+.found header { position: static; display: flex; align-items: center; gap: 8px; padding: 10px 0 4px; }
+.found header strong { overflow-wrap: anywhere; }
+.found header small { flex: 1; color: var(--muted); }
+.match { display: flex; gap: 12px; width: 100%; border: 0; border-radius: 4px; background: none; padding: 2px 6px; text-align: left; }
+.match:hover { background: var(--raised); }
+.match small { width: 42px; flex: none; text-align: right; color: var(--muted); }
+.match code { overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+.match mark { background: rgb(229 199 107 / 0.35); color: inherit; border-radius: 2px; }

@@ -51,6 +51,8 @@ export type Config = {
   sandbox: SandboxMode;
   /** Blocks online models, web pages, MCP servers and everything else that leaves this computer or its network. */
   offline: boolean;
+  /** Tells you when the model has finished or needs you, while you are in another window. */
+  notify: boolean;
 };
 
 const defaults: Config = {
@@ -83,6 +85,7 @@ const defaults: Config = {
   browserAuto: "open",
   sandbox: "off",
   offline: false,
+  notify: true,
 };
 
 export const configPath = process.env.LOCODE_CONFIG ?? join(homedir(), ".config", "locode", "config.json");

@@ -24,9 +24,17 @@
       <section id="center">
         <div id="top">
           <div id="tabs" role="tablist"></div>
+          <button id="quickButton" title="Change the selected lines with the model" hidden>✎ Edit</button>
           <button id="run" title="Run this file (F5)" hidden>▶ Run</button>
         </div>
         <div id="work">
+        <form id="quick" hidden>
+          <input id="quickText" aria-label="What to change" placeholder="What should change in these lines?" />
+          <span id="quickState" class="hint"></span>
+          <button id="quickGo" class="primary">Edit</button>
+          <button id="quickKeep" type="button" class="primary" hidden>Keep</button>
+          <button id="quickClose" type="button">Cancel</button>
+        </form>
         <div id="editor"></div>
         <div id="welcome">
           <h1>locode</h1>
@@ -85,6 +93,7 @@
         <div id="log" aria-live="polite"></div>
         <div id="live" hidden><span id="liveLabel"></span> <span id="liveTime"></span><span id="liveText"></span></div>
         <div id="suggest" hidden></div>
+        <div id="queued" aria-label="Waiting messages" hidden></div>
         <div id="attached" aria-label="Attached files" hidden></div>
         <form id="form">
           <button id="attach" type="button" class="tool-button" title="Attach files, or drag them here" aria-label="Attach files">
@@ -96,7 +105,7 @@
         </form>
       </section>
     </main>
-    <footer id="status"><button id="terminalButton">Terminal</button><button id="gitButton" title="Changes and checkpoints"></button><span id="where"></span><span id="info"></span><span id="online" title="Your messages and the files the model reads are sent to this service"></span><button id="offline" aria-pressed="false"></button><button id="context" title="Summarize the conversation to free up context"></button><span id="release"></span></footer>
+    <footer id="status"><button id="terminalButton">Terminal</button><button id="gitButton" title="Changes and checkpoints"></button><span id="where"></span><span id="info"></span><span id="online" title="Your messages and the files the model reads are sent to this service"></span><span id="cost" title="What online models used in this conversation. An estimate from the prices in Model profiles"></span><button id="offline" aria-pressed="false"></button><button id="context" title="Summarize the conversation to free up context"></button><span id="release"></span></footer>
     <section id="settings" class="sheet" aria-label="Settings" hidden>
       <div class="page">
         <header><h1>Settings</h1><button id="closeSettings">Done</button></header>
@@ -155,9 +164,13 @@
           <label for="profilePrompt">Instructions</label><select id="profilePrompt"></select>
           <label for="profileThink">Think before answering</label><select id="profileThink"><option value="">General setting</option><option value="yes">Yes</option><option value="no">No</option></select>
           <label for="profileTemperature">Temperature, 0 to 2. Lower is more predictable</label><input id="profileTemperature" type="number" min="0" max="2" step="0.1" placeholder="Default" />
+          <label for="profilePriceIn">Price for a million tokens sent, for online models</label><input id="profilePriceIn" type="number" min="0" step="any" placeholder="Unknown" />
+          <label for="profilePriceOut">Price for a million tokens received</label><input id="profilePriceOut" type="number" min="0" step="any" placeholder="Unknown" />
           <label for="profileContext">Context limit in tokens</label><input id="profileContext" type="number" min="4096" step="1024" placeholder="General setting" />
         </div>
         <p id="profileScore" class="hint"></p>
+        <h3>Online use this month</h3>
+        <div id="usageList"></div>
         <h2>MCP servers</h2>
         <p>MCP servers give the model extra tools, such as access to a database or another app. A server you add runs with your account's permissions, so only add ones you trust.</p>
         <div id="serverList" class="list"></div>
@@ -180,10 +193,25 @@
           <label for="setContext">Context limit in tokens</label><input id="setContext" type="number" min="4096" step="1024" />
           <label for="setSteps">Most steps per request</label><input id="setSteps" type="number" min="1" />
           <label for="setCompact">Compact automatically when the context is nearly full</label><input id="setCompact" type="checkbox" />
+          <label for="setNotify">Notify me when the model finishes or needs me, while I am in another window</label><input id="setNotify" type="checkbox" />
           <label for="setComplete">Autocomplete while typing</label><input id="setComplete" type="checkbox" />
           <label for="setUrls">Chat server addresses, one per line</label><textarea id="setUrls" rows="3" spellcheck="false"></textarea>
           <label for="setModels">Folders with .gguf models, one per line</label><textarea id="setModels" rows="2" spellcheck="false"></textarea>
         </div>
+      </div>
+    </section>
+    <section id="find" class="sheet" aria-label="Search in project" hidden>
+      <div class="page">
+        <header><h1>Search in project</h1><button id="closeFind">Done</button></header>
+        <div class="findrow"><input id="findText" aria-label="Search for" placeholder="Search for" spellcheck="false" /><input id="replaceText" aria-label="Replace with" placeholder="Replace with" spellcheck="false" /><button id="replaceAll" disabled>Replace all</button></div>
+        <div class="findrow">
+          <label class="check"><input id="findCase" type="checkbox" /> Match case</label>
+          <label class="check"><input id="findWord" type="checkbox" /> Whole word</label>
+          <label class="check"><input id="findRegex" type="checkbox" /> Regular expression</label>
+          <input id="findFilter" aria-label="Only in files" placeholder="Only in files, such as *.ts, !test" spellcheck="false" />
+        </div>
+        <p id="findState" role="status"></p>
+        <div id="findResults"></div>
       </div>
     </section>
     <section id="git" class="sheet" aria-label="Changes and checkpoints" hidden>

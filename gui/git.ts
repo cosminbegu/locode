@@ -173,7 +173,7 @@ export function createGit({ call, toast, opened, pick, compare }: Tools) {
 
   const hide = () => void ($("git").hidden = true);
   $("closeGit").onclick = hide;
-  $("git").onkeydown = (e) => e.key === "Escape" && hide();
+  $("git").onkeydown = (e) => void (e.key === "Escape" && hide());
   return {
     show() {
       opened();

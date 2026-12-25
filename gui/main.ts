@@ -2,13 +2,15 @@ import { execFile } from "node:child_process";
 import { existsSync, type FSWatcher, readFileSync, realpathSync, watch, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, parse, resolve } from "node:path";
-import { app, BrowserWindow, dialog, ipcMain, Menu, type MenuItemConstructorOptions, net, protocol, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, type MenuItemConstructorOptions, net, protocol, shell, Notification, powerSaveBlocker } from "electron";
+import { readDocument } from "../src/documents.ts";
+import { formatDuration } from "../src/format.ts";
 import { pathToFileURL } from "node:url";
 import { loadConfig } from "../src/config.ts";
 import { resolveInside } from "../src/tools.ts";
 import { parseServers, splitCommand } from "../src/mcp.ts";
 import { runCommand } from "../src/run.ts";
-import { Session } from "../src/session.ts";
+import { Session, type Status } from "../src/session.ts";
 import { type TerminalId, Terminals } from "./terminal.ts";
 
 const here = import.meta.dirname;
@@ -33,7 +35,30 @@ async function loadShellPath() {
   if (path) process.env.PATH = path;
 }
 
+let working = "";
+let awake: number | null = null;
+/** Keeps the computer from sleeping during a task, and calls the user back from another window. */
+function follow(s: Status) {
+  if (s.running === working) return;
+  const before = working;
+  working = s.running;
+  if (working && awake === null) awake = powerSaveBlocker.start("prevent-app-suspension");
+  else if (!working && awake !== null) {
+    powerSaveBlocker.stop(awake);
+    awake = null;
+  }
+  const text = working === "approval" ? "The model is waiting for your answer." : !working && before && s.workedMs > 5000 ? `The model has finished. It worked for ${formatDuration(s.workedMs)}.` : "";
+  if (!text || !win || win.isFocused() || !loadConfig().notify || !Notification.isSupported()) return;
+  const n = new Notification({ title: `locode: ${s.root.split(/[\\/]/).pop()}`, body: text });
+  n.on("click", () => {
+    if (win?.isMinimized()) win.restore();
+    win?.show();
+  });
+  n.show();
+}
+
 function openFolder(dir: string) {
+  working = "";
   const root = realpathSync(dir);
   if (root === realpathSync(homedir()) || root === parse(root).root) {
     dialog.showErrorBox("Choose a project folder", "Open one project folder, not your whole home folder or disk.");
@@ -42,7 +67,10 @@ function openFolder(dir: string) {
   session?.close();
   watcher?.close();
   unsavedCount = 0;
-  const send = (e: unknown) => win && !win.isDestroyed() && win.webContents.send("event", e);
+  const send = (e: any) => {
+    if (e.type === "status" && session?.root === e.status.root) follow(e.status);
+    if (win && !win.isDestroyed()) win.webContents.send("event", e);
+  };
   let next: Session;
   try {
     next = new Session(root, loadConfig(), send);
@@ -114,7 +142,7 @@ function buildMenu() {
       { role: "editMenu" },
       {
         label: "View",
-        submenu: [cmd("Changes and Checkpoints", "CmdOrCtrl+Shift+G", "git"), cmd("Toggle File Tree", "CmdOrCtrl+B", "toggleTree"), cmd("Swap Files and Chat Sides", undefined, "swapSides"), cmd("Focus Chat", "CmdOrCtrl+L", "focusChat"), cmd("Ask About Selection", "CmdOrCtrl+Shift+L", "askSelection"), sepr, { role: "zoomIn" }, { role: "zoomOut" }, { role: "resetZoom" }, sepr, { role: "togglefullscreen" }, { role: "toggleDevTools" }],
+        submenu: [cmd("Changes and Checkpoints", "CmdOrCtrl+Shift+G", "git"), cmd("Toggle File Tree", "CmdOrCtrl+B", "toggleTree"), cmd("Swap Files and Chat Sides", undefined, "swapSides"), cmd("Search in Project", "CmdOrCtrl+Shift+F", "find"), cmd("Quick Edit", "CmdOrCtrl+K", "quickEdit"), cmd("Focus Chat", "CmdOrCtrl+L", "focusChat"), cmd("Ask About Selection", "CmdOrCtrl+Shift+L", "askSelection"), sepr, { role: "zoomIn" }, { role: "zoomOut" }, { role: "resetZoom" }, sepr, { role: "togglefullscreen" }, { role: "toggleDevTools" }],
       },
       { label: "Run", submenu: [cmd("Run File", "F5", "runFile"), cmd("Stop Run", "Shift+F5", "stopRun"), sepr, cmd("Toggle Terminal", "Ctrl+`", "toggleTerminal")] },
       { label: "Chat", submenu: [cmd("New Chat", "CmdOrCtrl+Shift+N", "newChat"), cmd("Conversation History…", "CmdOrCtrl+Shift+H", "history"), cmd("Compact Conversation", undefined, "compact"), cmd("Compare Models…", "CmdOrCtrl+Shift+M", "compare"), sepr, cmd("Undo Last Changes", undefined, "undoTurn"), cmd("Stop", undefined, "stop")] },
@@ -179,6 +207,11 @@ const handlers: Record<string, (...args: any[]) => unknown> = {
   compact: (focus) => void need().compact(String(focus ?? "")),
   addService: (s) =>
     need().addService({ name: String(s.name).trim(), url: String(s.url).trim(), key: String(s.key).trim(), models: (s.models as unknown[]).map(String), context: Math.max(4096, Number(s.context) || 131_072), vision: s.vision === true }),
+  find: (o) => need().find(o),
+  replace: (o, text, paths) => need().replace(o, String(text), (paths as unknown[]).map(String)),
+  quickEdit: (q) => need().quickEdit(q),
+  stopQuickEdit: () => session?.stopQuickEdit(),
+  readDocument: (name, bytes) => readDocument(String(name), new Uint8Array(bytes)),
   planFirst: (on) => need().setPlanFirst(on === true),
   offline: (on) => need().setOffline(on === true),
   changeProject: (patch) => need().changeProject(Object(patch)),

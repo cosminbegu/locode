@@ -1,8 +1,9 @@
+import type { Price } from "./usage.ts";
 import { assertReachable, explain, resolveKey } from "./services.ts";
 
 /** What a service turned out not to accept, learned from its first error. */
 type Quirks = { noUsage?: boolean; noThinking?: boolean; reasoning?: "always" | "never"; noTemperature?: boolean };
-export type Backend = { kind: "llama" | "ollama" | "openai"; url: string; model: string; label: string; ctx: number; vision?: boolean; service?: string; key?: string; quirks?: Quirks };
+export type Backend = { kind: "llama" | "ollama" | "openai"; url: string; model: string; label: string; ctx: number; vision?: boolean; service?: string; key?: string; price?: Price; quirks?: Quirks };
 
 export type ToolCall = { id: string; name: string; args: Record<string, any>; error?: string };
 
@@ -23,11 +24,15 @@ export type Message = {
 
 export type ToolSpec = { name: string; description: string; parameters: Record<string, any> };
 
+/** Told about every reply that reports how many tokens it used. */
+export const meter: { onUsage?: (b: Backend, tokensIn: number, tokensOut: number) => void } = {};
+
 export type ChatResult = {
   content: string;
   reasoning: string;
   toolCalls: ToolCall[];
   promptTokens?: number;
+  replyTokens?: number;
   tokensPerSecond?: number;
   truncated: boolean;
 };
@@ -248,6 +253,7 @@ export async function chat(b: Backend, messages: Message[], opts: ChatOptions = 
       if (j.done) {
         finished = true;
         out.promptTokens = j.prompt_eval_count;
+        out.replyTokens = j.eval_count;
         out.truncated = j.done_reason === "length";
         if (j.eval_duration) out.tokensPerSecond = j.eval_count / (j.eval_duration / 1e9);
       }
@@ -267,9 +273,13 @@ export async function chat(b: Backend, messages: Message[], opts: ChatOptions = 
       finished = true;
       out.truncated = choice.finish_reason === "length";
     }
-    if (j.usage) out.promptTokens = j.usage.prompt_tokens;
+    if (j.usage) {
+      out.promptTokens = j.usage.prompt_tokens;
+      out.replyTokens = j.usage.completion_tokens;
+    }
     if (j.timings) out.tokensPerSecond = j.timings.predicted_per_second;
   }
+  if (out.promptTokens) meter.onUsage?.(b, out.promptTokens, out.replyTokens ?? 0);
   if (!finished) throw new Error("The model server closed the connection before finishing its reply.");
 
   for (const [i, p] of partial.entries()) {

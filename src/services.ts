@@ -1,8 +1,9 @@
 import type { Backend } from "./llm.ts";
+import type { Price } from "./usage.ts";
 
 /** An online or self-hosted service with an OpenAI-compatible API. */
 export type Service = { name: string; url: string; key: string; models: ServiceModel[]; context: number };
-export type ServiceModel = { id: string; context?: number; vision?: boolean };
+export type ServiceModel = { id: string; context?: number; vision?: boolean; price?: Price };
 
 /** While offline is on, nothing in the app may contact an address outside this computer or its network. */
 export const network = { offline: false };
@@ -66,7 +67,9 @@ async function listAt(url: string, key: string, who: string): Promise<ServiceMod
     .map((m: any) => {
       const inputs = m.architecture?.input_modalities ?? m.input_modalities ?? m.modalities?.input ?? m.supported_input_modalities;
       const context = Number(m.context_length ?? m.context_window ?? m.max_model_len ?? m.max_context_length);
-      return { id: String(m.id ?? m.name ?? ""), ...(context > 0 ? { context } : {}), ...(Array.isArray(inputs) ? { vision: inputs.includes("image") } : {}) };
+      // OpenRouter gives the price of a single token.
+      const [cheap, dear] = [Number(m.pricing?.prompt) * 1e6, Number(m.pricing?.completion) * 1e6];
+      return { id: String(m.id ?? m.name ?? ""), ...(cheap >= 0 && dear >= 0 ? { price: { in: cheap, out: dear } } : {}), ...(context > 0 ? { context } : {}), ...(Array.isArray(inputs) ? { vision: inputs.includes("image") } : {}) };
     })
     .filter((m) => m.id && !/embed|whisper|tts|dall-e|moderation|rerank|transcribe/i.test(m.id));
 }
@@ -95,6 +98,6 @@ export async function connect(typed: { name: string; url: string; key: string; m
 
 export function serviceBackends(services: Service[]): Backend[] {
   return services.flatMap((s) =>
-    s.models.map((m) => ({ kind: "openai" as const, url: s.url, model: m.id, label: m.id, service: s.name, key: s.key, ctx: m.context ?? s.context, vision: m.vision === true })),
+    s.models.map((m) => ({ kind: "openai" as const, url: s.url, model: m.id, label: m.id, service: s.name, key: s.key, ctx: m.context ?? s.context, vision: m.vision === true, price: m.price })),
   );
 }

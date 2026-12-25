@@ -2,9 +2,10 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import * as monaco from "monaco-editor";
-import { formatDuration } from "../src/format.ts";
+import { formatDuration, usageText } from "../src/format.ts";
 import { createCompare, scoreText } from "./compare.ts";
 import { createGit } from "./git.ts";
+import { createSearch } from "./search.ts";
 import { createSettings } from "./settings.ts";
 import type { TerminalEvent, TerminalId } from "./terminal.ts";
 import type { Attachment, Entry, ModelChoice, SessionEvent, SettingsView, Status } from "../src/session.ts";
@@ -110,11 +111,13 @@ async function openFile(path: string) {
 }
 
 function activate(t: Tab | null) {
+  if (t !== active) closeQuick(true);
   if (active) active.view = editor.saveViewState();
   active = t;
   editor.setModel(t?.model ?? null);
   if (t?.view) editor.restoreViewState(t.view);
   if (t) editor.focus();
+  $("quickButton").hidden = !t;
   $("run").hidden = !t || !RUNNABLE.test(t.path);
   $("welcome").hidden = !!t;
   drawTabs();
@@ -134,7 +137,7 @@ function drawTabs() {
       const name = el("button", "", t.path.split("/").pop());
       name.title = t.path;
       name.onclick = () => activate(t);
-      box.onauxclick = (e) => e.button === 1 && closeTab(t);
+      box.onauxclick = (e) => void (e.button === 1 && closeTab(t));
       const close = el("button", "close", isDirty(t) ? "●" : "×");
       close.setAttribute("aria-label", `Close ${t.path}`);
       close.onclick = () => closeTab(t);
@@ -191,6 +194,93 @@ async function syncFromDisk() {
   }
   drawTabs();
 }
+
+// ---- quick edit ----
+
+let quick: { model: monaco.editor.ITextModel; from: number; to: number; old: string; marks: monaco.editor.IEditorDecorationsCollection | null; zone: string; busy: boolean; done: boolean } | null = null;
+function openQuick() {
+  if (!active) return toast("Open a file first.");
+  if (quick?.done) closeQuick(true);
+  const s = editor.getSelection()!;
+  // A selection that ends at the start of a line does not include that line.
+  const to = s.endLineNumber > s.startLineNumber && s.endColumn === 1 ? s.endLineNumber - 1 : s.endLineNumber;
+  const model = active.model;
+  quick = { model, from: s.startLineNumber, to, old: "", marks: null, zone: "", busy: false, done: false };
+  quick.marks = editor.createDecorationsCollection([{ range: new monaco.Range(quick.from, 1, to, 1), options: { isWholeLine: true, className: "quick-lines" } }]);
+  $("quick").hidden = false;
+  $("quickGo").hidden = false;
+  $("quickKeep").hidden = true;
+  $("quickClose").textContent = "Cancel";
+  $("quickState").textContent = quick.from === to ? `Line ${to}` : `Lines ${quick.from} to ${to}`;
+  $<HTMLInputElement>("quickText").value = "";
+  $<HTMLInputElement>("quickText").disabled = false;
+  $("quickText").focus();
+}
+
+async function runQuick() {
+  const q = quick;
+  if (!q || q.busy || q.done) return;
+  const text = (a: number, b: number) => (a > b ? "" : q.model.getValueInRange(new monaco.Range(a, 1, b, q.model.getLineMaxColumn(b))));
+  const version = q.model.getAlternativeVersionId();
+  q.old = text(q.from, q.to);
+  q.busy = true;
+  $("quickState").textContent = "Working…";
+  $<HTMLInputElement>("quickText").disabled = true;
+  try {
+    const made = await call<string>("quickEdit", { path: active!.path, before: text(Math.max(1, q.from - 150), q.from - 1), lines: q.old, after: text(q.to + 1, Math.min(q.model.getLineCount(), q.to + 150)), request: $<HTMLInputElement>("quickText").value });
+    if (quick !== q) return;
+    if (q.model.getAlternativeVersionId() !== version) throw new Error("The file changed in the meantime, so the edit was not applied.");
+    if (made === q.old) throw new Error("The model made no change. Try saying it differently.");
+    q.model.pushStackElement();
+    q.model.pushEditOperations([], [{ range: new monaco.Range(q.from, 1, q.to, q.model.getLineMaxColumn(q.to)), text: made }], () => null);
+    q.model.pushStackElement();
+    const end = q.from + made.split("\n").length - 1;
+    q.marks!.set([{ range: new monaco.Range(q.from, 1, end, 1), options: { isWholeLine: true, className: "quick-new" } }]);
+    editor.changeViewZones((z) => {
+      const node = el("pre", "quick-old", q.old);
+      node.style.fontSize = "13px";
+      node.style.lineHeight = `${editor.getOption(monaco.editor.EditorOption.lineHeight)}px`;
+      q.zone = z.addZone({ afterLineNumber: q.from - 1, heightInLines: Math.min(20, q.old.split("\n").length), domNode: node });
+    });
+    q.done = true;
+    $("quickState").textContent = "Red is before, green is after";
+    $("quickGo").hidden = true;
+    $("quickKeep").hidden = false;
+    $("quickClose").textContent = "Undo";
+    $("quickKeep").focus();
+  } catch (e) {
+    if (quick === q) {
+      toast((e as Error).message);
+      $("quickState").textContent = "";
+      $<HTMLInputElement>("quickText").disabled = false;
+      $("quickText").focus();
+    }
+  } finally {
+    q.busy = false;
+  }
+}
+
+function closeQuick(keep: boolean) {
+  const q = quick;
+  if (!q) return;
+  quick = null;
+  if (q.busy) run(call("stopQuickEdit"));
+  if (q.zone) editor.changeViewZones((z) => z.removeZone(q.zone));
+  const at = q.marks?.getRange(0);
+  if (q.done && !keep && at && !q.model.isDisposed()) {
+    q.model.pushStackElement();
+    q.model.pushEditOperations([], [{ range: new monaco.Range(at.startLineNumber, 1, at.endLineNumber, q.model.getLineMaxColumn(at.endLineNumber)), text: q.old }], () => null);
+    q.model.pushStackElement();
+  }
+  q.marks?.clear();
+  $("quick").hidden = true;
+  editor.focus();
+}
+$("quick").onsubmit = (e) => (e.preventDefault(), run(runQuick()));
+$("quickKeep").onclick = () => closeQuick(true);
+$("quickClose").onclick = () => closeQuick(false);
+$("quick").onkeydown = (e) => void (e.key === "Escape" && (e.stopPropagation(), closeQuick(false)));
+$("quickButton").onclick = () => openQuick();
 
 monaco.languages.registerInlineCompletionsProvider({ pattern: "**" }, {
   debounceDelayMs: 80,
@@ -249,7 +339,7 @@ function startCreate(kind: "file" | "folder") {
     if (e.key === "Escape") end();
     if (e.key === "Enter") run(finishCreate(mine));
   };
-  name.onblur = () => !drawing && document.hasFocus() && end();
+  name.onblur = () => void (!drawing && document.hasFocus() && end());
   drawTree();
   row.scrollIntoView({ block: "nearest" });
 }
@@ -424,7 +514,10 @@ function renderEntry(e: Entry) {
 }
 
 function drawStatus(s: Status) {
+  const finished = !!status?.running && !s.running;
   status = s;
+  if (finished) setTimeout(sendNext);
+  $("cost").textContent = s.usage.requests ? usageText(s.usage) : "";
   $("model").textContent = s.model || "Choose a model";
   $("online").textContent = s.online && `Online: ${s.online}`;
   $("model").title = s.model ? `${s.model} (click to change)` : "No model is running";
@@ -514,6 +607,10 @@ async function readAttachment(file: File): Promise<Attachment> {
     if (status?.model && !status.vision) throw new Error(`${status.model} cannot read images. Choose a model with vision to attach ${file.name}.`);
     return { name: file.name, image: await readImage(file).catch(() => Promise.reject(new Error(`${file.name} could not be opened as an image.`))) };
   }
+  if (/\.(pdf|docx|xlsx|pptx)$/i.test(file.name)) {
+    if (file.size > 50_000_000) throw new Error(`${file.name} is larger than 50 MB.`);
+    return { name: file.name, text: await call<string>("readDocument", file.name, new Uint8Array(await file.arrayBuffer())) };
+  }
   if (file.size > 5_000_000) throw new Error(`${file.name} is larger than 5 MB.`);
   const bytes = new Uint8Array(await file.arrayBuffer());
   try {
@@ -540,7 +637,7 @@ async function attachFiles(list: File[], failed: string[] = []) {
 
 async function attachFromTree(path: string) {
   // An @mention ends at a space, so such paths are attached as a copy instead.
-  if (/[\s:]/.test(path)) return attachFiles([new File([(await call("read", path)).text], path, { type: "text/plain" })]);
+  if (/[\s:]/.test(path) && !/\.(pdf|docx|xlsx|pptx)$/i.test(path)) return attachFiles([new File([(await call("read", path)).text], path, { type: "text/plain" })]);
   input.value += `${input.value && !/\s$/.test(input.value) ? " " : ""}@${path} `;
   input.focus();
 }
@@ -567,7 +664,7 @@ chatPane.ondragover = (e) => {
   e.dataTransfer!.dropEffect = "copy";
   chatPane.classList.add("drop");
 };
-chatPane.ondragleave = (e) => !chatPane.contains(e.relatedTarget as Node | null) && chatPane.classList.remove("drop");
+chatPane.ondragleave = (e) => void (!chatPane.contains(e.relatedTarget as Node | null) && chatPane.classList.remove("drop"));
 chatPane.ondrop = (e) => {
   chatPane.classList.remove("drop");
   if (!carriesFile(e)) return;
@@ -588,11 +685,57 @@ for (const type of ["dragover", "drop"] as const)
     e.dataTransfer.dropEffect = "none";
   });
 
-async function submit() {
-  if (status?.running) return call("stop");
+/** Messages written while the model works. They are sent one by one when it is free. */
+let queue: { text: string; files: typeof attached }[] = [];
+function enqueue() {
   const text = input.value.trim();
+  if (!text && !attached.length) return;
+  if (/^\/\w+/.test(text) && OWN[text.match(/^\/(\w+)/)![1]]) return toast("The model is still working. Try this command when it has finished.");
+  queue.push({ text, files: attached });
+  input.value = "";
+  attached = [];
+  drawAttached();
+  drawSuggest();
+  drawQueue();
+}
+function drawQueue() {
+  $("queued").hidden = !queue.length;
+  $("queued").replaceChildren(
+    ...queue.map((q) => {
+      const chip = el("div", "chip");
+      const drop = el("button", "", "×");
+      drop.title = "Do not send this message";
+      drop.setAttribute("aria-label", drop.title);
+      drop.onclick = () => ((queue = queue.filter((x) => x !== q)), drawQueue());
+      chip.append(el("span", "", `Next: ${q.text || q.files.map((f) => f.name).join(", ")}`), drop);
+      return chip;
+    }),
+  );
+}
+function sendNext() {
+  const next = queue.shift();
+  if (!next) return;
+  drawQueue();
+  run(submit(next));
+}
+/** Stopping also holds back the waiting messages, and puts them where they can be edited. */
+function stopWork() {
+  if (queue.length) {
+    input.value = [...queue.map((q) => q.text), input.value].filter(Boolean).join("\n");
+    attached = [...queue.flatMap((q) => q.files), ...attached].slice(0, 10);
+    queue = [];
+    drawQueue();
+    drawAttached();
+  }
+  return call("stop");
+}
+
+/** Sends what is in the box, or a message that waited. Then the box, which may be in use, is left alone. */
+async function submit(waited?: (typeof queue)[number]) {
+  if (status?.running) return waited ? void queue.unshift(waited) : stopWork();
+  const text = waited?.text ?? input.value.trim();
   // Shell commands do not go to the model, so attachments wait for the next message.
-  const sending = text.startsWith("!") ? [] : attached;
+  const sending = text.startsWith("!") ? [] : (waited?.files ?? attached);
   if (!text && !sending.length) return;
   if (!root) return toast("Open a folder first.");
   const own = text.match(/^\/(\w+)(?:\s+([\s\S]*))?$/);
@@ -604,10 +747,12 @@ async function submit() {
   await Promise.all(tabs.filter((t) => t.timer).map(pushUnsaved));
   const p = editor.getPosition();
   const at = active && p ? { path: active.path, line: p.lineNumber, lineText: active.model.getLineContent(p.lineNumber) } : null;
-  input.value = "";
-  if (sending.length) {
-    attached = [];
-    drawAttached();
+  if (!waited) {
+    input.value = "";
+    if (sending.length) {
+      attached = [];
+      drawAttached();
+    }
   }
   if (text) history.push(text);
   historyAt = history.length;
@@ -643,6 +788,7 @@ function rank(query: string, list: string[], limit: number): string[] {
 
 const OWN: Record<string, { description: string; run: (rest: string) => unknown }> = {
   compact: { description: "Summarize the conversation to free up context. Add words to say what to keep", run: (rest) => call("compact", rest) },
+  search: { description: "Search and replace in the whole project", run: (rest) => searchPage.show(rest) },
   changes: { description: "See and commit changes, or go back to a checkpoint", run: () => gitPage.show() },
   compare: { description: "Send one prompt to several models and see the answers side by side", run: () => comparison.show() },
   history: { description: "Open an earlier conversation", run: () => showHistory() },
@@ -714,9 +860,9 @@ input.onkeydown = (e) => {
   }
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
-    if (status?.running) toast("The model is still working. Press Stop to interrupt it.");
+    if (status?.running) enqueue();
     else run(submit());
-  } else if (e.key === "Escape" && status?.running) run(call("stop"));
+  } else if (e.key === "Escape" && status?.running) run(stopWork());
   else if (e.key === "ArrowUp" && history.length && (!input.value || input.value === history[historyAt])) {
     e.preventDefault();
     historyAt = Math.max(0, historyAt - 1);
@@ -910,7 +1056,7 @@ const decide = (ok: boolean, always = false) => run(call("decide", reviewing, ok
 $("yes").onclick = () => decide(true);
 $("always").onclick = () => decide(true, true);
 $("no").onclick = () => decide(false);
-$("reason").onkeydown = (e) => e.key === "Enter" && decide(false);
+$("reason").onkeydown = (e) => void (e.key === "Enter" && decide(false));
 
 // ---- palette ----
 
@@ -954,7 +1100,7 @@ query.onkeydown = (e) => {
     if (o) palette.close(), o.run();
   }
 };
-palette.onclick = (e) => e.target === palette && palette.close();
+palette.onclick = (e) => void (e.target === palette && palette.close());
 
 async function chooseModel() {
   if (!root) return toast("Open a folder first.");
@@ -984,7 +1130,7 @@ let gitDiff: monaco.editor.IStandaloneDiffEditor | null = null;
 const gitPage = createGit({
   call,
   toast,
-  opened: () => (palette.close(), settings.hide(), comparison.hide()),
+  opened: () => (palette.close(), settings.hide(), comparison.hide(), searchPage.hide()),
   pick: (title, list) => openPalette(title, (q) => list.filter((o) => o.label.toLowerCase().includes(q.toLowerCase()) || o === list.at(-1))),
   compare(path, before, after) {
     gitDiff ??= monaco.editor.createDiffEditor($("gitDiff"), { theme: "locode", automaticLayout: true, readOnly: true, fontSize: 13, minimap: { enabled: false }, hideUnchangedRegions: { enabled: true }, useInlineViewWhenSpaceIsLimited: true });
@@ -996,7 +1142,20 @@ const gitPage = createGit({
   },
 });
 
-const comparison = createCompare({ call, toast, markdown, opened: () => (palette.close(), settings.hide(), gitPage.hide()) });
+const comparison = createCompare({ call, toast, markdown, opened: () => (palette.close(), settings.hide(), gitPage.hide(), searchPage.hide()) });
+const searchPage = createSearch({
+  call,
+  toast,
+  opened: () => (palette.close(), settings.hide(), gitPage.hide(), comparison.hide()),
+  goTo: (path, line, column, length) =>
+    run(
+      openFile(path).then(() => {
+        if (active?.path !== path) return;
+        editor.setSelection(new monaco.Selection(line, column, line, column + length));
+        editor.revealLineInCenter(line);
+      }),
+    ),
+});
 
 const commands: Record<string, () => void> = {
   git: () => (root ? gitPage.show() : toast("Open a folder first.")),
@@ -1026,7 +1185,9 @@ const commands: Record<string, () => void> = {
   },
   newChat: () => run(call("newChat")),
   undoTurn: () => run(call("undoTurn")),
-  stop: () => run(call("stop")),
+  stop: () => run(stopWork()),
+  find: () => (root ? searchPage.show(active && editor.getSelection() ? active.model.getValueInRange(editor.getSelection()!) : "") : toast("Open a folder first.")),
+  quickEdit: () => openQuick(),
 };
 function placePanels() {
   const chatLeft = localStorage.getItem("chatSide") === "left";
@@ -1090,6 +1251,9 @@ bridge.onEvent((e: SessionEvent | TerminalEvent | { type: "opened"; root: string
       settings.hide();
       comparison.reset();
       gitPage.reset();
+      searchPage.reset();
+      queue = [];
+      drawQueue();
       $("folder").textContent = root.split(/[\\/]/).pop()!;
       $("folder").title = `${root} (click to open another folder)`;
       $("open").hidden = true;

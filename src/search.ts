@@ -1,3 +1,4 @@
+import { isDocument } from "./documents.ts";
 import { execFile } from "node:child_process";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -7,7 +8,7 @@ import { embed, type EmbedTarget } from "./llm.ts";
 
 const exec = promisify(execFile);
 const SKIP_DIRS = new Set([".git", ".locode", "node_modules", "dist", "build", "target", "vendor", ".venv", "venv", "__pycache__", ".next", ".cache", "coverage", ".idea", ".DS_Store"]);
-const BINARY = /\.(png|jpe?g|gif|webp|ico|icns|pdf|zip|gz|tgz|xz|7z|dmg|gguf|safetensors|bin|exe|dylib|so|o|a|class|jar|wasm|woff2?|ttf|otf|mp[34]|mov|wav|sqlite|db|xlsx?|docx?|pptx?|pyc|DS_Store)$/i;
+const BINARY = /\.(png|jpe?g|gif|webp|ico|icns|zip|gz|tgz|xz|7z|dmg|gguf|safetensors|bin|exe|dylib|so|o|a|class|jar|wasm|woff2?|ttf|otf|mp[34]|mov|wav|sqlite|db|xls|doc|ppt|pyc|DS_Store)$/i;
 const NOISE = /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|poetry\.lock|uv\.lock|go\.sum)$|\.min\.(js|css)$|\.map$/;
 const MAX_FILES = 20000;
 const MAX_BYTES = 400_000;
@@ -160,7 +161,7 @@ export class CodeIndex {
     const current = new Set<string>();
     const changed: { path: string; mtime: number; size: number }[] = [];
     for (const path of files) {
-      if (NOISE.test(path)) continue;
+      if (NOISE.test(path) || isDocument(path)) continue;
       try {
         const st = statSync(join(this.root, path));
         if (st.size > MAX_BYTES) continue;

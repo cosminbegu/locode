@@ -160,7 +160,7 @@ export function createCompare({ call, toast, markdown, opened }: Tools) {
     $("compare").hidden = true;
   }
   $("closeCompare").onclick = hide;
-  $("compare").onkeydown = (e) => e.key === "Escape" && hide();
+  $("compare").onkeydown = (e) => void (e.key === "Escape" && hide());
 
   return {
     show: () => attempt(show()),

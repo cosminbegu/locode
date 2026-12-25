@@ -4,8 +4,9 @@ import { basename, join } from "node:path";
 import type { Message } from "./llm.ts";
 import type { Entry } from "./session.ts";
 import { resolveInside } from "./tools.ts";
+import type { Usage } from "./usage.ts";
 
-export type Conversation = { version: 1; id: string; title: string; created: number; updated: number; root: string; entries: Entry[]; messages: Message[] };
+export type Conversation = { version: 1; id: string; title: string; created: number; updated: number; root: string; entries: Entry[]; messages: Message[]; /** What online models used in this conversation. */ usage?: Usage };
 export type ConversationInfo = { id: string; title: string; updated: number; requests: number };
 
 const ID = /^[\w-]{1,80}$/;
