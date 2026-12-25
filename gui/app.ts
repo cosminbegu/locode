@@ -1,3 +1,4 @@
+import type { PaneState } from "./browser.ts";
 import { icon } from "./icons.ts";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
@@ -88,6 +89,7 @@ function pushUnsaved(t: Tab) {
 }
 
 async function openFile(path: string) {
+  if (PICTURE.test(path)) return showPicture(path);
   if (others.includes(path)) return toast(`${path.split("/").pop()} is not a text file, so it cannot be shown here.`);
   let t = tabs.find((x) => x.path === path);
   if (!t) {
@@ -114,7 +116,115 @@ async function openFile(path: string) {
   activate(t);
 }
 
+const PICTURE = /\.(png|jpe?g|gif|webp|bmp|ico|avif)$/i;
+/** What covers the editor: the browser, a picture by its path, or nothing. */
+let view = "";
+let pictures: string[] = [];
+let web: PaneState | null = null;
+
+function setView(v: string) {
+  view = v;
+  $("browser").hidden = v !== "browser";
+  $("picture").hidden = !v || v === "browser";
+  if (v) closeQuick(true);
+  $("quickButton").hidden = !!v || !active;
+  $("run").hidden = !!v || !active || !RUNNABLE.test(active.path);
+  drawTabs();
+  drawTree();
+}
+
+async function showPicture(path: string) {
+  let data: string;
+  try {
+    data = await call<string>("picture", path);
+  } catch (e) {
+    return toast(`${path}: ${(e as Error).message}`);
+  }
+  const img = $<HTMLImageElement>("pictureImage");
+  img.src = data;
+  img.alt = path;
+  if (!pictures.includes(path)) pictures.push(path);
+  setView(path);
+  await img.decode().catch(() => {});
+  if (view !== path) return;
+  const bytes = Math.round((data.length - data.indexOf(",")) * 0.75);
+  $("pictureAbout").textContent = img.naturalWidth ? `${path} · ${img.naturalWidth} × ${img.naturalHeight} · ${bytes >= 1e6 ? `${(bytes / 1e6).toFixed(1)} MB` : `${Math.ceil(bytes / 1000)} kB`}` : `${path} is damaged, so it cannot be shown.`;
+}
+
+function closeView(v: string) {
+  if (v === "browser") {
+    web = null;
+    run(call("browserDo", "close"));
+  } else pictures = pictures.filter((p) => p !== v);
+  setView(view === v ? "" : view);
+}
+
+function showBrowser() {
+  if (!root) return toast("Open a folder first.");
+  web ??= { type: "browser", open: false, url: "", title: "", loading: false, back: false, forward: false, busy: false, reveal: false, error: "" };
+  setView("browser");
+  drawBrowser();
+  placeBrowser();
+}
+
+function drawBrowser() {
+  if (!web) return;
+  const url = $<HTMLInputElement>("browserUrl");
+  if (document.activeElement !== url) url.value = web.url;
+  $<HTMLButtonElement>("browserBack").disabled = !web.back;
+  $<HTMLButtonElement>("browserForward").disabled = !web.forward;
+  $<HTMLButtonElement>("browserReload").disabled = $<HTMLButtonElement>("browserOutside").disabled = !web.url;
+  $("browserReload").title = web.loading ? "Stop loading" : "Reload";
+  $("browserBar").classList.toggle("loading", web.loading);
+  $("browserBusy").hidden = !web.busy;
+}
+
+let placed = "";
+let placing = false;
+/** The page lies above everything else, so it must give way to dialogs, questions and messages. */
+function placeBrowser() {
+  if (placing) return;
+  placing = true;
+  const step = () => {
+    let box: { x: number; y: number; width: number; height: number } | null = null;
+    if (view === "browser" && web?.open && web.url) {
+      const r = $("browserPage").getBoundingClientRect();
+      const free = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 3);
+      const note = $("toast").hidden ? r.bottom : Math.min(r.bottom, $("toast").getBoundingClientRect().top - 6);
+      if (free && $("browserPage").contains(free) && !document.querySelector(".split.active, dialog[open]")) box = { x: r.x, y: r.y, width: r.width, height: note - r.y };
+    }
+    const now = JSON.stringify(box);
+    if (now !== placed) {
+      placed = now;
+      run(call("browserPlace", box));
+    }
+    if (view === "browser") return void requestAnimationFrame(step);
+    placing = false;
+  };
+  step();
+}
+
+$("browserBar").onsubmit = (e) => {
+  e.preventDefault();
+  const url = $<HTMLInputElement>("browserUrl");
+  const typed = url.value;
+  url.blur();
+  run(call("browserGo", typed));
+};
+$("browserUrl").onfocus = () => $<HTMLInputElement>("browserUrl").select();
+$("browserBack").onclick = () => run(call("browserDo", "back"));
+$("browserForward").onclick = () => run(call("browserDo", "forward"));
+$("browserReload").onclick = () => run(call("browserDo", web?.loading ? "stop" : "reload"));
+$("browserOutside").onclick = () => run(call("browserDo", "outside"));
+/** Only when the user asks for it. A page the model opens must not take the keyboard. */
+function openBrowser() {
+  showBrowser();
+  if (web && !web.url) $("browserUrl").focus();
+}
+$("browserButton").onclick = () => openBrowser();
+
 function activate(t: Tab | null) {
+  if (view) setView("");
   if (t !== active) closeQuick(true);
   if (active) active.view = editor.saveViewState();
   active = t;
@@ -137,7 +247,7 @@ function drawTabs() {
   if (count !== reportedUnsaved) run(call("unsavedCount", (reportedUnsaved = count)));
   $("tabs").replaceChildren(
     ...tabs.map((t) => {
-      const box = el("div", `tab${t === active ? " active" : ""}`);
+      const box = el("div", `tab${t === active && !view ? " active" : ""}`);
       const name = el("button");
       name.append(icon(t.path), el("span", "", t.path.split("/").pop()));
       name.title = t.path;
@@ -146,6 +256,21 @@ function drawTabs() {
       const close = el("button", "close", isDirty(t) ? "●" : "×");
       close.setAttribute("aria-label", `Close ${t.path}`);
       close.onclick = () => closeTab(t);
+      box.append(name, close);
+      return box;
+    }),
+    ...[...pictures, ...(web ? ["browser"] : [])].map((v) => {
+      const page = v === "browser";
+      const box = el("div", `tab${v === view ? " active" : ""}${page && web!.busy ? " busy" : ""}`);
+      const name = el("button");
+      const label = page ? (web!.title || "Browser").slice(0, 30) : v.split("/").pop()!;
+      name.append(icon(page ? "page.url" : v), el("span", "", label));
+      name.title = page ? web!.url || "Browser" : v;
+      name.onclick = () => (page ? showBrowser() : run(showPicture(v)));
+      box.onauxclick = (e) => void (e.button === 1 && closeView(v));
+      const close = el("button", "close", "×");
+      close.setAttribute("aria-label", `Close ${label}`);
+      close.onclick = () => closeView(v);
       box.append(name, close);
       return box;
     }),
@@ -395,7 +520,7 @@ function drawTree() {
   const rows: HTMLElement[] = [];
   const add = (label: string, path: string, depth: number, dir: boolean) => {
     const open = expanded.has(path);
-    const row = el("button", `row${dir ? " dir" : ""}${(dir ? path === selected : path === active?.path) ? " active" : ""}`);
+    const row = el("button", `row${dir ? " dir" : ""}${(dir ? path === selected : path === (view && view !== "browser" ? view : active?.path)) ? " active" : ""}`);
     row.style.paddingLeft = `${10 + depth * 13}px`;
     row.append(el("span", "icon", dir ? (open ? "▾" : "▸") : ""), icon(path, dir, open), el("span", "", label));
     row.setAttribute("role", "treeitem");
@@ -641,7 +766,12 @@ async function attachFiles(list: File[], failed: string[] = []) {
 }
 
 async function attachFromTree(path: string) {
-  if (others.includes(path)) return toast("From this list you can add text, PDF and Office files. Use the paperclip to add a picture.");
+  if (PICTURE.test(path)) {
+    const data = await call<string>("picture", path);
+    const bytes = Uint8Array.from(atob(data.slice(data.indexOf(",") + 1)), (c) => c.charCodeAt(0));
+    return attachFiles([new File([bytes], path.split("/").pop()!, { type: data.slice(5, data.indexOf(";")) })]);
+  }
+  if (others.includes(path)) return toast("From this list you can add text, pictures, PDF and Office files.");
   // An @mention ends at a space, so such paths are attached as a copy instead.
   if (/[\s:]/.test(path) && !/\.(pdf|docx|xlsx|pptx)$/i.test(path)) return attachFiles([new File([(await call("read", path)).text], path, { type: "text/plain" })]);
   input.value += `${input.value && !/\s$/.test(input.value) ? " " : ""}@${path} `;
@@ -1170,7 +1300,8 @@ const commands: Record<string, () => void> = {
   history: () => run(showHistory()),
   compact: () => run(call("compact")),
   save: () => run(save(active)),
-  closeTab: () => closeTab(active),
+  closeTab: () => (view ? closeView(view) : closeTab(active)),
+  browser: () => openBrowser(),
   quickOpen: () => openPalette("Go to file", (q) => rank(q, files, 60).map((f) => ({ label: f, run: () => run(openFile(f)) }))),
   newFile: () => startCreate("file"),
   newFolder: () => startCreate("folder"),
@@ -1229,7 +1360,7 @@ $("undo").onclick = commands.undoTurn;
 $("new").onclick = commands.newChat;
 $("install").onclick = () => run(call("setup"));
 
-bridge.onEvent((e: SessionEvent | TerminalEvent | { type: "opened"; root: string } | { type: "update"; version: string }) => {
+bridge.onEvent((e: SessionEvent | TerminalEvent | { type: "opened"; root: string } | { type: "update"; version: string } | PaneState) => {
   switch (e.type) {
     case "opened": {
       for (const t of tabs) {
@@ -1240,6 +1371,9 @@ bridge.onEvent((e: SessionEvent | TerminalEvent | { type: "opened"; root: string
       root = e.root;
       files = [];
       others = [];
+      pictures = [];
+      web = null;
+      setView("");
       emptyFolders = [];
       expanded.clear();
       selected = null;
@@ -1288,6 +1422,16 @@ bridge.onEvent((e: SessionEvent | TerminalEvent | { type: "opened"; root: string
       return comparison.update(e.runs, e.active, e.judged, e.tasks);
     case "download":
       return settings.download(e.download);
+    case "browser": {
+      const before = web;
+      if (e.open) web = e;
+      else if (web?.open) web = null;
+      if (e.error) toast(e.error);
+      if (e.open && e.reveal && view !== "browser") return showBrowser();
+      if (!web && view === "browser") setView("");
+      else if (before?.title !== web?.title || before?.busy !== web?.busy || before?.url !== web?.url) drawTabs();
+      return drawBrowser();
+    }
     case "update":
       $("update").hidden = false;
       $("update").textContent = `Version ${e.version} is available`;

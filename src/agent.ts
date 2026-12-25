@@ -273,6 +273,8 @@ export class Agent {
       }
 
       const answered = new Set<string>();
+      const shown: string[] = [];
+      const show = this.backend.vision ? (image: string) => void shown.push(image) : undefined;
       try {
         for (const call of r.toolCalls) {
           signal.throwIfAborted();
@@ -282,7 +284,7 @@ export class Agent {
           let result: string;
           try {
             if (call.error) throw new ToolError(call.error + (r.truncated ? " Your output was cut off by the length limit, so work in smaller pieces." : ""));
-            result = await runTool(call.name, call.args, ctx);
+            result = await runTool(call.name, call.args, { ...ctx, show });
           } catch (e) {
             signal.throwIfAborted();
             ok = false;
@@ -311,6 +313,7 @@ export class Agent {
         // Every tool call needs an answer or the next request is malformed.
         for (const call of r.toolCalls)
           if (!answered.has(call.id)) this.messages.push({ role: "tool", content: "Stopped by the user before this ran to completion.", toolCallId: call.id, toolName: call.name });
+        if (shown.length) this.messages.push({ role: "user", synthetic: true, content: "This is what the browser shows. It is a web page, not a message from the user.", images: shown });
       }
     }
   }

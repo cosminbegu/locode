@@ -34,6 +34,8 @@ export type ToolContext = {
   files: FileAccess;
   index: CodeIndex;
   browser: Browser;
+  /** Shows the model a picture, if it can see. */
+  show?(image: string): void;
   approve(a: Approval): Promise<{ ok: boolean; reason?: string }>;
   signal?: AbortSignal;
   /** Refuses anything that changes files, runs programs or opens pages. */
@@ -70,9 +72,11 @@ export const TOOL_SPECS: ToolSpec[] = [
   spec("write_file", "Create a new file, or replace a whole small file. Prefer edit_file for existing files.", { path: str, content: str }, ["path", "content"]),
   spec("run_command", "Run a shell command in the project folder, such as tests or a build. Not for long-running servers.", { command: str }, ["command"]),
   spec("browser_open", "Open an http(s) URL in a real browser. Returns page text, numbered elements and console messages.", { url: str }, ["url"]),
-  spec("browser_read", "Read the current browser page again.", {}, []),
+  spec("browser_read", "Read the current browser page, which the user may have opened. Long pages have several parts.", { part: int }, []),
+  spec("browser_back", "Go back to the previous browser page.", {}, []),
+  spec("browser_screenshot", "Look at a picture of the browser page, to check layout and design.", {}, []),
   spec("browser_click", "Click a numbered element from the last browser result.", { element: int }, ["element"]),
-  spec("browser_type", "Type text into a numbered field. Set submit to press Enter afterwards.", { element: int, text: str, submit: { type: "boolean" } }, ["element", "text"]),
+  spec("browser_type", "Type text into a numbered field, or choose an option of a select by its name. Set submit to press Enter afterwards.", { element: int, text: str, submit: { type: "boolean" } }, ["element", "text"]),
 ];
 
 const REQUIRED = new Map(TOOL_SPECS.map((t) => [t.name, t.parameters.required as string[]]));
@@ -282,7 +286,15 @@ export async function runTool(name: string, args: Record<string, any>, ctx: Tool
       return clip(await ctx.browser.open(url.href), 9000);
     }
     case "browser_read":
-      return clip(await ctx.browser.read(), 9000);
+      return clip(await ctx.browser.read(Number(args.part ?? 1)), 9000);
+    case "browser_back":
+      return clip(await ctx.browser.back(), 9000);
+    case "browser_screenshot": {
+      if (!ctx.show) throw new ToolError("You cannot see pictures. Use browser_read instead.");
+      const { image, about } = await ctx.browser.screenshot();
+      ctx.show(image);
+      return `${about}. It follows in the next message.`;
+    }
     case "browser_click": {
       const origin = new URL(await ctx.browser.currentUrl()).origin;
       await approveBrowser(ctx, `Click element ${args.element} on ${origin}`, origin);

@@ -120,8 +120,8 @@ main { flex: 1; display: flex; min-height: 0; }
 #input { flex: 1; resize: none; max-height: 40vh; min-width: 0; }
 
 #status { display: flex; justify-content: space-between; gap: 20px; padding: 3px 12px; background: var(--raised); color: var(--muted); font-size: 12px; white-space: nowrap; }
-#terminalButton, #gitButton, #offline, #update { padding: 0 8px; border: 0; border-radius: 4px; background: none; color: inherit; }
-#terminalButton:hover, #gitButton:hover, #offline:hover { background: var(--border); color: var(--text); }
+#terminalButton, #browserButton, #gitButton, #offline, #update { padding: 0 8px; border: 0; border-radius: 4px; background: none; color: inherit; }
+#terminalButton:hover, #browserButton:hover, #gitButton:hover, #offline:hover { background: var(--border); color: var(--text); }
 #where { flex: 1; }
 #status span { overflow: hidden; text-overflow: ellipsis; }
 
@@ -252,3 +252,13 @@ label.item { cursor: pointer; }
 .kind { width: 16px; height: 16px; flex: none; }
 .row { align-items: center; }
 .tab > button:first-child { display: flex; align-items: center; gap: 6px; }
+#browser, #picture { position: absolute; inset: 0; background: var(--bg); display: flex; flex-direction: column; z-index: 2; }
+#browserBar { display: flex; align-items: center; gap: 4px; padding: 5px 8px; background: var(--panel); border-bottom: 1px solid var(--border); flex: none; }
+#browserBar.loading { border-bottom-color: var(--accent); }
+#browserUrl { flex: 1; min-width: 60px; padding: 3px 9px; }
+#browserBusy { color: var(--accent); white-space: nowrap; }
+.tab.busy > button:first-child { color: var(--accent); }
+#browserPage { flex: 1; min-height: 0; display: grid; place-items: center; padding: 20px; text-align: center; }
+#picture { align-items: center; justify-content: center; gap: 10px; padding: 20px; }
+#pictureImage { min-height: 0; max-width: 100%; max-height: calc(100% - 40px); object-fit: contain; background: repeating-conic-gradient(#2a2e37 0 25%, #20242b 0 50%) 0 0 / 16px 16px; }
+#pictureAbout { margin: 0; }

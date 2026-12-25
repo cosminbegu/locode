@@ -36,6 +36,18 @@
           <button id="quickClose" type="button">Cancel</button>
         </form>
         <div id="editor"></div>
+        <div id="picture" hidden><img id="pictureImage" alt="" /><p id="pictureAbout" class="hint"></p></div>
+        <div id="browser" hidden>
+          <form id="browserBar">
+            <button id="browserBack" type="button" class="tool-button" title="Back" aria-label="Back"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3L5 8l5 5" /></svg></button>
+            <button id="browserForward" type="button" class="tool-button" title="Forward" aria-label="Forward"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3l5 5-5 5" /></svg></button>
+            <button id="browserReload" type="button" class="tool-button" title="Reload" aria-label="Reload"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2v3h-3" /></svg></button>
+            <input id="browserUrl" aria-label="Web address" placeholder="Web address, such as localhost:3000" spellcheck="false" autocomplete="off" />
+            <span id="browserBusy" role="status" hidden>The model is using this page</span>
+            <button id="browserOutside" type="button" title="Open this page in your usual browser">Open outside</button>
+          </form>
+          <div id="browserPage"><p class="hint">Enter an address above, or ask the model to open a page. You both use the same page.</p></div>
+        </div>
         <div id="welcome">
           <h1>locode</h1>
           <span id="version"></span>
@@ -105,7 +117,7 @@
         </form>
       </section>
     </main>
-    <footer id="status"><button id="terminalButton">Terminal</button><button id="gitButton" title="Changes and checkpoints"></button><span id="where"></span><span id="info"></span><span id="online" title="Your messages and the files the model reads are sent to this service"></span><span id="cost" title="What online models used in this conversation. An estimate from the prices in Model profiles"></span><button id="offline" aria-pressed="false"></button><button id="context" title="Summarize the conversation to free up context"></button><button id="update" hidden></button><span id="release"></span></footer>
+    <footer id="status"><button id="terminalButton">Terminal</button><button id="browserButton" title="Open the browser tab">Browser</button><button id="gitButton" title="Changes and checkpoints"></button><span id="where"></span><span id="info"></span><span id="online" title="Your messages and the files the model reads are sent to this service"></span><span id="cost" title="What online models used in this conversation. An estimate from the prices in Model profiles"></span><button id="offline" aria-pressed="false"></button><button id="context" title="Summarize the conversation to free up context"></button><button id="update" hidden></button><span id="release"></span></footer>
     <section id="settings" class="sheet" aria-label="Settings" hidden>
       <div class="page">
         <header><h1>Settings</h1><button id="closeSettings">Done</button></header>

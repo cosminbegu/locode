@@ -339,6 +339,8 @@ export class App {
       run_command: `Run ${a.command}`,
       browser_open: `Open ${a.url}`,
       browser_read: "Read page",
+      browser_back: "Go back",
+      browser_screenshot: "Look at page",
       browser_click: `Click element ${a.element}`,
       browser_type: `Type into element ${a.element}`,
     };

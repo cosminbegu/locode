@@ -4,7 +4,7 @@ import { totalmem } from "node:os";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { Agent, type AgentEvents } from "./agent.ts";
 import { ActivityLog } from "./activity.ts";
-import { Browser } from "./browser.ts";
+import { Browser, type Connect } from "./browser.ts";
 import { suggestCheck } from "./check.ts";
 import { type Checkpoint, Checkpoints } from "./checkpoints.ts";
 import { compare, type CompareRun, type Contestant, READ_ONLY, type Task } from "./compare.ts";
@@ -149,12 +149,12 @@ export class Session {
   private entryTimers = new Map<number, NodeJS.Timeout>();
   private closed = false;
 
-  constructor(root: string, cfg: Config, emit: (e: SessionEvent) => void) {
+  constructor(root: string, cfg: Config, emit: (e: SessionEvent) => void, connect: Connect | null = null) {
     this.root = root;
     this.cfg = { ...cfg };
     this.emit = (e) => this.closed || emit(e);
     this.servers = new Servers(this.cfg);
-    this.browser = new Browser(cfg.headlessBrowser);
+    this.browser = new Browser(cfg.headlessBrowser, connect);
     this.index = new CodeIndex(root, join(cacheDir(root), "index.db"));
     this.index.onStatus = () => this.status();
     this.store = new Conversations(root);
@@ -719,6 +719,15 @@ export class Session {
     return { text: decodeText(readFileSync(abs)), mtime: st.mtimeMs };
   }
 
+  /** A picture as an address the window can show. */
+  readPicture(path: string): string {
+    const kind = path.match(/\.(png|jpe?g|gif|webp|bmp|ico|avif)$/i)?.[1].toLowerCase();
+    if (!kind) throw new Error("This is not a picture.");
+    const abs = resolveInside(this.root, path);
+    if (statSync(abs).size > 40_000_000) throw new Error("This picture is too large to show.");
+    return `data:image/${kind === "jpg" ? "jpeg" : kind === "ico" ? "x-icon" : kind};base64,${readFileSync(abs).toString("base64")}`;
+  }
+
   /** Refuses to overwrite a version the editor has not seen, unless force is set. */
   writeFile(path: string, text: string, seenMtime: number | null, force: boolean): { mtime: number } | { conflict: true } {
     const abs = resolveInside(this.root, path);
@@ -1062,7 +1071,9 @@ export class Session {
       write_file: `Write ${a.path}`,
       run_command: `Run ${a.command}`,
       browser_open: `Open ${a.url}`,
-      browser_read: "Read page",
+      browser_read: `Read page${a.part > 1 ? `, part ${a.part}` : ""}`,
+      browser_back: "Go back",
+      browser_screenshot: "Look at page",
       browser_click: `Click element ${a.element}`,
       browser_type: `Type into element ${a.element}`,
     };

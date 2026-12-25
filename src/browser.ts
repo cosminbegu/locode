@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { cacheDir } from "./config.ts";
+import { isPrivate } from "./services.ts";
 
 const CHROMES = [
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -21,13 +22,36 @@ const SNAPSHOT = `(() => {
   const els = [...document.querySelectorAll("a[href],button,input,textarea,select,[role=button],[role=link],[role=checkbox],[role=tab],[contenteditable=true],[onclick]")].filter((e) => visible(e) && e.type !== "hidden").slice(0, 120);
   const items = els.map((e, i) => {
     e.setAttribute("data-locode-id", String(i + 1));
-    const label = (e.getAttribute("aria-label") || e.labels?.[0]?.innerText || e.innerText || e.placeholder || e.name || e.title || "").trim().replace(/\\s+/g, " ").slice(0, 80);
+    const label = (e.getAttribute("aria-label") || e.labels?.[0]?.innerText || (e.tagName === "SELECT" ? "" : e.innerText) || e.placeholder || e.name || e.title || "").trim().replace(/\\s+/g, " ").slice(0, 80);
+    const choices = e.tagName === "SELECT" ? " options: " + [...e.options].slice(0, 30).map((o) => o.text.trim()).join(" | ").slice(0, 400) : "";
     const kind = e.tagName.toLowerCase() + (e.type && e.tagName === "INPUT" ? ":" + e.type : "");
     const value = e.type === "password" ? "" : e.type === "checkbox" || e.type === "radio" ? (e.checked ? " (checked)" : "") : ("value" in e && e.value && e.tagName !== "BUTTON" ? " = " + JSON.stringify(String(e.value).slice(0, 60)) : "");
-    return "[" + (i + 1) + "] " + kind + " " + JSON.stringify(label) + value;
+    return "[" + (i + 1) + "] " + kind + " " + JSON.stringify(label) + value + choices;
   });
-  return { title: document.title, url: location.href, text: (document.body?.innerText || "").replace(/\\n{3,}/g, "\\n\\n").slice(0, 6000), items };
+  return { title: document.title, url: location.href, text: (document.body?.innerText || "").replace(/\\n{3,}/g, "\\n\\n").slice(0, 200000), items };
 })()`;
+
+/** Turns what was typed in the address bar into a web address. */
+export function address(typed: string): string {
+  const t = typed.trim();
+  if (!t) throw new Error("Enter a web address.");
+  const known = /^https?:\/\//i.test(t);
+  if (!known && /^[a-z][a-z0-9+.-]*:(?!\d)/i.test(t)) throw new Error("Only http and https addresses can be opened.");
+  if (!known && (/\s/.test(t) || !/^(localhost|\[|[^/]*[.:])/i.test(t))) return `https://duckduckgo.com/?q=${encodeURIComponent(t)}`;
+  try {
+    const url = new URL(known ? t : `http://${t}`);
+    if (!known && !isPrivate(url.href)) url.protocol = "https:";
+    return url.href;
+  } catch {
+    throw new Error(`${t} is not a web address.`);
+  }
+}
+
+/** A page that is already there, such as the browser tab of the app. */
+export type Link = { send(method: string, params: object): Promise<any>; close(): void };
+export type Connect = (create: boolean, event: (m: { method: string; params: any }) => void, closed: () => void) => Promise<Link | null>;
+
+const PART = 6000;
 
 export class Browser {
   localOnly = false;
@@ -38,12 +62,28 @@ export class Browser {
   private pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
   private listeners = new Set<(method: string) => void>();
   private console: string[] = [];
+  private link: Link | null = null;
+  private connect: Connect | null;
+  private shots = 0;
 
-  constructor(headless: boolean) {
+  constructor(headless: boolean, connect: Connect | null = null) {
     this.headless = headless;
+    this.connect = connect;
+  }
+
+  /** Uses the browser tab of the app. The user may have opened or closed it in the meantime. */
+  private async join(create: boolean): Promise<boolean> {
+    if (this.link) return true;
+    const link = await this.connect!(create, (m) => this.receive(m), () => (this.link = null));
+    if (!link) return false;
+    this.link = link;
+    this.console = [];
+    await Promise.all([this.send("Page.enable"), this.send("Runtime.enable"), this.send("Log.enable"), this.send("Emulation.setFocusEmulationEnabled", { enabled: true })]);
+    return true;
   }
 
   private async start() {
+    if (this.connect) return void (await this.join(true));
     if (this.ws?.readyState === WebSocket.OPEN) return;
     this.close();
     const bin = CHROMES.find((c) => existsSync(c));
@@ -107,7 +147,13 @@ export class Browser {
     for (const l of this.listeners) l(m.method);
   }
 
-  private send(method: string, params: object = {}): Promise<any> {
+  private async send(method: string, params: object = {}): Promise<any> {
+    if (this.connect) {
+      if (!this.link && !(await this.join(false))) throw new Error("The browser is not open. Use browser_open first.");
+      let timer: NodeJS.Timeout | undefined;
+      const late = new Promise((_, reject) => (timer = setTimeout(() => reject(new Error(`The browser did not respond to ${method}.`)), 30_000)));
+      return Promise.race([this.link!.send(method, params), late]).finally(() => clearTimeout(timer));
+    }
     const ws = this.ws;
     if (ws?.readyState !== WebSocket.OPEN) return Promise.reject(new Error("The browser is not open. Use browser_open first."));
     const id = ++this.seq;
@@ -149,15 +195,34 @@ export class Browser {
     const loaded = this.waitLoad(15_000);
     const nav = await this.send("Page.navigate", { url });
     if (nav.errorText) throw new Error(`Could not open ${url}: ${nav.errorText}`);
-    await loaded;
+    // Moving within the same page does not load anything.
+    if (nav.loaderId) await loaded;
     await new Promise((r) => setTimeout(r, 300));
     return this.read();
   }
 
-  async read(): Promise<string> {
+  async back(): Promise<string> {
+    const h = await this.send("Page.getNavigationHistory");
+    const entry = h.entries[h.currentIndex - 1];
+    if (!entry || entry.url === "about:blank") throw new Error("There is no earlier page.");
+    await this.send("Page.navigateToHistoryEntry", { entryId: entry.id });
+    await this.settle();
+    return this.read();
+  }
+
+  /** A picture of the visible part of the page, at most 1280 wide. */
+  async screenshot(): Promise<{ image: string; about: string }> {
+    const v = await this.evaluate("({ dpr: devicePixelRatio, w: innerWidth, h: innerHeight, x: scrollX, y: scrollY, title: document.title, url: location.href })");
+    const r = await this.send("Page.captureScreenshot", { format: "jpeg", quality: 75, captureBeyondViewport: false, clip: { x: v.x, y: v.y, width: v.w, height: v.h, scale: Math.min(1, 1280 / (v.w * v.dpr)) } });
+    return { image: `data:image/jpeg;base64,${r.data}`, about: `Picture ${++this.shots} of ${v.url} (${v.title})` };
+  }
+
+  async read(part = 1): Promise<string> {
     const s = await this.evaluate(SNAPSHOT);
+    const parts = Math.max(1, Math.ceil(s.text.length / PART));
+    const at = Math.min(Math.max(1, Math.floor(part) || 1), parts);
     const log = this.console.length ? `\n\nConsole:\n${this.console.join("\n")}` : "";
-    return `${s.title}\n${s.url}\n\nElements:\n${s.items.join("\n") || "(none)"}\n\nPage text:\n${s.text}${log}`;
+    return `${s.title}\n${s.url}\n\nElements:\n${s.items.join("\n") || "(none)"}\n\nPage text${parts > 1 ? ` (part ${at} of ${parts}, use browser_read with part for the others)` : ""}:\n${s.text.slice((at - 1) * PART, at * PART)}${log}`;
   }
 
   async currentUrl(): Promise<string> {
@@ -183,12 +248,23 @@ export class Browser {
     const found = await this.evaluate(`(() => {
       const e = document.querySelector('[data-locode-id="${Number(id)}"]');
       if (!e) return false;
+      if (e.tagName === "SELECT") {
+        const want = ${JSON.stringify(text.trim().toLowerCase())};
+        const all = [...e.options];
+        const o = all.find((o) => o.text.trim().toLowerCase() === want || o.value.toLowerCase() === want) ?? all.find((o) => want && o.text.toLowerCase().includes(want));
+        if (!o) return "none";
+        e.value = o.value;
+        e.dispatchEvent(new Event("input", { bubbles: true }));
+        e.dispatchEvent(new Event("change", { bubbles: true }));
+        return "chosen";
+      }
       e.focus();
       if (e.select) e.select(); else getSelection().selectAllChildren(e);
       return true;
     })()`);
     if (!found) throw new Error(`There is no element [${id}]. Call browser_read for current element numbers.`);
-    await this.send("Input.insertText", { text });
+    if (found === "none") throw new Error(`Element [${id}] has no option "${text}".`);
+    if (found !== "chosen") await this.send("Input.insertText", { text });
     if (submit) {
       const key = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" };
       await this.send("Input.dispatchKeyEvent", { type: "keyDown", ...key });
@@ -208,6 +284,8 @@ export class Browser {
   }
 
   close() {
+    this.link?.close();
+    this.link = null;
     this.ws?.close();
     this.ws = null;
     if (this.proc) {

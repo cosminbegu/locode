@@ -7,7 +7,7 @@ A desktop code editor made for AI models that run on your own computer, through 
 ## What it does
 
 - **Autocomplete** from a small dedicated model, separate from the chat model.
-- **Chat that can work on your project.** The model can read, search and edit files, run commands and use a separate browser window. It asks before each change unless you turn on **Allow all**.
+- **Chat that can work on your project.** The model can read, search and edit files, run commands and use the built-in browser. It asks before each change unless you turn on **Allow all**.
 - **Undo** reverts the file edits from the last request.
 - **Attach files** by dragging them into the chat, pasting an image, or typing `@` and a file name. Images need a model with vision.
 - **Saved conversations.** Every chat is kept in the project's `.locode` folder and can be reopened from **History**. Git ignores that folder. You can also copy chats to a backup folder, such as one Google Drive for desktop keeps in sync, and restore them from there.
@@ -16,6 +16,8 @@ A desktop code editor made for AI models that run on your own computer, through 
 - **Plan first.** Tick **Plan** and the model shows its steps, which you can edit, before it changes anything.
 - **Automatic checks.** After the model changes files, locode runs your project's check and sends any errors back to it.
 - **For security work.** List the systems you may test, limit what commands can do (macOS), switch everything online off with one button, and export a report of what was done.
+- **Built-in browser.** Open it with the Browser button at the bottom. You and the model use the same page: it can open pages, read, click, type, choose options, go back and, with a vision model, look at a screenshot. It asks before it clicks or types, unless you change that in Settings.
+- **Picture viewer.** Click a picture in the file list to see it.
 - **Quick edit.** Select lines, press Cmd+K (Ctrl+K on Windows), say what to change, then keep or undo the result.
 - **Search and replace** in the whole project, with a checkpoint before anything is replaced.
 - **PDF, Word, Excel and PowerPoint files** can be dropped into the chat. The model reads their text, not their pictures.
@@ -89,7 +91,7 @@ Checkpoints leave out files that Git ignores and files over 20 MB.
 
 MCP servers you add yourself start with the app. Servers that come with a project or a plugin stay off until you switch them on, because starting one runs a program on your computer. Tokens and API keys you enter are stored as plain text in the settings file, which only your user account can read. To keep an API key out of that file, enter `${NAME}` and set an environment variable with that name.
 
-With an online model service, your messages and every file the model reads are sent to that company. locode never switches from a local model to an online one by itself. If you choose an online model for a job in Settings, such as making plans, it gets the text for that job even while the chat uses a local model.
+With an online model service, your messages and every file the model reads are sent to that company. locode never switches from a local model to an online one by itself. This includes the page in the built-in browser, so do not leave a private page open there while you use an online model. Sign-ins in that browser are kept in memory only and end when you close the tab. If you choose an online model for a job in Settings, such as making plans, it gets the text for that job even while the chat uses a local model.
 
 Searching for models contacts huggingface.co. Checking for a new version contacts GitHub, and the daily check is off until you turn it on.
 
