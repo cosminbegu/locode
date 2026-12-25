@@ -1,7 +1,7 @@
 import { scoreText } from "./compare.ts";
 import type { Extensions, ModelChoice, SettingsView } from "../src/session.ts";
 
-type Tools = { call<T = any>(name: string, ...args: unknown[]): Promise<T>; toast(text: string): void; pick(title: string, options: { label: string; detail?: string; run: () => void }[]): void; opened(): void; chooseModel(): void };
+type Tools = { call<T = any>(name: string, ...args: unknown[]): Promise<T>; toast(text: string): void; pick(title: string, options: { label: string; detail?: string; run: () => void }[]): void; opened(): void; chooseModel(): void; openFile(path: string): void };
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -13,7 +13,7 @@ function el(tag: string, cls = "", text = ""): HTMLElement {
 }
 
 /** The settings page. Everything on it takes effect at once, so there is no save button. */
-export function createSettings({ call, toast, pick, opened, chooseModel }: Tools) {
+export function createSettings({ call, toast, pick, opened, chooseModel, openFile }: Tools) {
   let extensions: Extensions = { commands: [], servers: [], plugins: [] };
   let view: SettingsView | null = null;
 
@@ -154,6 +154,30 @@ export function createSettings({ call, toast, pick, opened, chooseModel }: Tools
     change({ prompts: view!.prompts.map((p) => (p === now ? next : p)), activePrompt: next.name });
   };
 
+  const project = (id: string, make: () => object) => ($(id).onchange = () => attempt(() => call("changeProject", make()).then(() => refresh())));
+  project("setCheckOn", () => ({ checkOn: field("setCheckOn").checked }));
+  project("setCheck", () => ({ check: field("setCheck").value }));
+  project("setScope", () => ({ scope: field("setScope").value }));
+  $("setBrowser").onchange = () => change({ browserAuto: field("setBrowser").value as SettingsView["browserAuto"] });
+  $("setSandbox").onchange = () => change({ sandbox: field("setSandbox").value as SettingsView["sandbox"] });
+  $("activityReport").onclick = () =>
+    attempt(async () => {
+      const path = await call<string>("activityReport");
+      hide();
+      openFile(path);
+    });
+  function drawProject() {
+    const p = view!.project;
+    field("setCheckOn").checked = p.checkOn;
+    if (document.activeElement !== $("setCheck")) field("setCheck").value = p.check;
+    if (document.activeElement !== $("setScope")) field("setScope").value = p.scope;
+    $("scopeState").textContent = p.rules ? `${p.rules} ${p.rules === 1 ? "system is" : "systems are"} in scope. locode asks you before a command, page or tool names any other system, even with Allow all on. It cannot see addresses that a script works out by itself.` : "No systems are listed, so locode does not check where commands connect to.";
+    field("setBrowser").value = view!.browserAuto;
+    field("setSandbox").value = view!.sandbox;
+    $<HTMLSelectElement>("setSandbox").disabled = !view!.sandboxAvailable;
+    $("sandboxHint").textContent = view!.sandboxAvailable ? "With limits on, commands also cannot read your SSH, cloud and API keys. Some tools fail because of that, such as git push over SSH. Your own terminal is not limited." : "These limits use a feature of macOS and are not available on this system yet.";
+  }
+
   let known: ModelChoice[] = [];
   let profileKey = "";
   const options = (id: string, list: [string, string][], value: string) => {
@@ -208,6 +232,7 @@ export function createSettings({ call, toast, pick, opened, chooseModel }: Tools
     $<HTMLInputElement>("setCompact").checked = view.autoCompact;
     $<HTMLInputElement>("setComplete").checked = view.autocomplete;
     if (rejected || !$("promptEdit").contains(document.activeElement)) drawPrompts();
+    drawProject();
     drawProfile();
     drawServices();
     drawBackup();

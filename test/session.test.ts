@@ -7,7 +7,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import type { Config } from "../src/config.ts";
+import { type Config, loadConfig } from "../src/config.ts";
 import { formatDuration } from "../src/format.ts";
 import { listEmptyFolders } from "../src/search.ts";
 import { type Attachment, type Entry, Session, type SessionEvent } from "../src/session.ts";
@@ -40,7 +40,7 @@ async function open(root: string, vision: boolean, kind: "llama" | "ollama" = "l
   const events: SessionEvent[] = [];
   const s = new Session(
     root,
-    { chatUrls: [url], fimUrl: nowhere, embedUrl: nowhere, modelDirs: [], contextLimit: 8192, thinking: true, autocomplete: false, startHelpers: false, headlessBrowser: true, maxSteps: 5, autoCompact: true, backupDir: "", mcpServers: {}, disabledMcp: [], disabledPlugins: [], prompts: [], activePrompt: "", services: [], profiles: {}, scores: {}, ...extra },
+    { ...loadConfig(), browserAuto: "ask", chatUrls: [url], fimUrl: nowhere, embedUrl: nowhere, modelDirs: [], contextLimit: 8192, thinking: true, autocomplete: false, startHelpers: false, headlessBrowser: true, maxSteps: 5, autoCompact: true, backupDir: "", mcpServers: {}, disabledMcp: [], disabledPlugins: [], prompts: [], activePrompt: "", services: [], profiles: {}, scores: {}, ...extra },
     (e) => events.push(e),
   );
   after(() => (s.close(), server.close()));

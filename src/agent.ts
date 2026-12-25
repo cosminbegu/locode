@@ -231,6 +231,9 @@ export class Agent {
     const seen = new Map<string, { count: number; result: string; message: Message }>();
     let nudges = 0;
     let stuck = 0;
+    let edited = false;
+    let checks = 0;
+    let found = "";
 
     for (let step = 0; ; step++) {
       signal.throwIfAborted();
@@ -249,6 +252,17 @@ export class Agent {
         if ((r.truncated || !r.content.trim()) && nudges++ < 2) {
           this.messages.push({ role: "user", synthetic: true, content: r.truncated ? "Your reply was cut off. Continue, and keep it shorter." : "Your reply was empty. Continue with the task, or give the final answer." });
           continue;
+        }
+        if (edited && ctx.check && checks++ < 3) {
+          edited = false;
+          const problems = await ctx.check();
+          signal.throwIfAborted();
+          // The same report twice means the model cannot fix it, or did not cause it.
+          if (problems && problems !== found) {
+            found = problems;
+            this.messages.push({ role: "user", synthetic: true, content: `An automatic check of the project after your changes reported this:\n${problems}\n\nFix what your changes caused. If a problem was there before, or has nothing to do with the task, leave it and say so in one sentence.` });
+            continue;
+          }
         }
         return;
       }
@@ -280,7 +294,10 @@ export class Agent {
                 : `${clip(result, 1500)}\nThis is the same error as before. Do not repeat this call; try something different.`;
           } else seen.set(key, { count: 1, result, message });
           // After a change, repeating a check such as the test suite is progress, not a loop.
-          if (ok && (call.name === "edit_file" || call.name === "write_file")) seen.clear();
+          if (ok && (call.name === "edit_file" || call.name === "write_file")) {
+            seen.clear();
+            edited = true;
+          }
           this.messages.push(message);
           answered.add(call.id);
           ev.onToolEnd(call, result, ok);

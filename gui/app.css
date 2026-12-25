@@ -78,7 +78,7 @@ main { flex: 1; display: flex; min-height: 0; }
 #chat { width: var(--chat); flex: none; background: var(--panel); border-left: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; }
 #chat > header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 6px 10px; border-bottom: 1px solid var(--border); }
 #model { flex: 1 0 calc(100% - 76px); width: 0; overflow: hidden; text-overflow: ellipsis; text-align: left; }
-#chat label { display: flex; align-items: center; gap: 4px; margin-right: 6px; color: var(--muted); white-space: nowrap; }
+#chat label { display: flex; align-items: center; gap: 4px; color: var(--muted); white-space: nowrap; }
 #undo { margin-left: auto; }
 #setup { display: flex; align-items: center; gap: 10px; padding: 9px 12px; background: var(--select); }
 #log { flex: 1; overflow: auto; padding: 12px; user-select: text; overflow-wrap: anywhere; }
@@ -120,8 +120,8 @@ main { flex: 1; display: flex; min-height: 0; }
 #input { flex: 1; resize: none; max-height: 40vh; min-width: 0; }
 
 #status { display: flex; justify-content: space-between; gap: 20px; padding: 3px 12px; background: var(--raised); color: var(--muted); font-size: 12px; white-space: nowrap; }
-#terminalButton { padding: 0 8px; border: 0; border-radius: 4px; background: none; color: inherit; }
-#terminalButton:hover { background: var(--border); color: var(--text); }
+#terminalButton, #gitButton, #offline { padding: 0 8px; border: 0; border-radius: 4px; background: none; color: inherit; }
+#terminalButton:hover, #gitButton:hover, #offline:hover { background: var(--border); color: var(--text); }
 #where { flex: 1; }
 #status span { overflow: hidden; text-overflow: ellipsis; }
 
@@ -144,7 +144,7 @@ main { flex: 1; display: flex; min-height: 0; }
 #settings h2 { margin: 34px 0 6px; padding-top: 18px; border-top: 1px solid var(--border); font-size: 16px; }
 #settings header + h2 { margin-top: 4px; border-top: 0; padding-top: 0; }
 #settings h3 { margin: 22px 0 4px; font-size: 14px; }
-.sheet .page p { margin: 0 0 10px; color: var(--muted); }
+.sheet .page p, .side p { margin: 0 0 10px; color: var(--muted); }
 #settings p strong { color: var(--text); font-weight: 600; }
 #settings code { font: 12px var(--mono); overflow-wrap: anywhere; }
 .list { max-height: 340px; overflow: auto; margin: 0 0 12px; }
@@ -191,3 +191,29 @@ label.item { cursor: pointer; }
 .answer ul, .answer ol { padding-left: 20px; }
 .answer h4 { margin: 10px 0 5px; }
 .answer .plain { white-space: pre-wrap; }
+#offline[aria-pressed="true"] { color: var(--green); }
+.outside { margin: 0; padding: 10px 14px; color: var(--red); overflow-wrap: anywhere; }
+#planText { flex: 1; margin: 12px 14px; font: 13px/1.6 var(--mono); resize: none; }
+.sheet select { font: inherit; color: var(--text); background: var(--raised); border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; min-width: 0; }
+.columns { display: grid; grid-template-columns: minmax(320px, 420px) 1fr; height: 100%; }
+.side { overflow: auto; padding: 0 18px 40px; border-right: 1px solid var(--border); }
+.side h2 { margin: 26px 0 4px; font-size: 15px; }
+.side p { margin: 0 0 10px; color: var(--muted); }
+.side textarea, .side form input { width: 100%; }
+.side form input { flex: 1; min-width: 0; }
+#gitChanges { max-height: 45vh; overflow: auto; margin-bottom: 10px; }
+#gitMessage { margin-bottom: 8px; }
+.change { display: flex; align-items: center; gap: 8px; padding: 2px 4px; border-radius: 5px; }
+.change.active { background: var(--select); }
+.change .name { flex: 1; min-width: 0; border: 0; background: none; text-align: left; padding: 3px 0; overflow: hidden; text-overflow: ellipsis; }
+.change small { color: var(--yellow); } .change small.new { color: var(--green); } .change small.deleted, .change small.conflict { color: var(--red); }
+.change .undo { visibility: hidden; padding: 1px 7px; }
+.change:hover .undo, .change:focus-within .undo { visibility: visible; }
+.past { display: grid; grid-template-columns: 1fr auto; gap: 0 10px; align-items: center; padding: 6px 0; border-top: 1px solid var(--border); }
+.past:first-child { border-top: 0; }
+.past span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.past small { grid-column: 1; color: var(--muted); }
+.past button { grid-column: 2; grid-row: 1 / 3; }
+.columns .main { min-width: 0; position: relative; }
+#gitDiff { position: absolute; inset: 0; }
+#gitNote { padding: 24px; color: var(--muted); }

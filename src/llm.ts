@@ -1,4 +1,4 @@
-import { explain, resolveKey } from "./services.ts";
+import { assertReachable, explain, resolveKey } from "./services.ts";
 
 /** What a service turned out not to accept, learned from its first error. */
 type Quirks = { noUsage?: boolean; noThinking?: boolean; reasoning?: "always" | "never"; noTemperature?: boolean };
@@ -44,6 +44,7 @@ export type ChatOptions = {
 };
 
 async function getJson(url: string, timeout = 1500, body?: unknown): Promise<any> {
+  assertReachable(url);
   const res = await fetch(url, {
     method: body ? "POST" : "GET",
     headers: body ? { "Content-Type": "application/json" } : undefined,
@@ -147,6 +148,7 @@ function adapt(b: Backend, error: string): boolean {
 }
 
 export async function chat(b: Backend, messages: Message[], opts: ChatOptions = {}): Promise<ChatResult> {
+  assertReachable(b.url);
   const tools = opts.tools?.map((t) => ({ type: "function", function: t }));
   const out: ChatResult = { content: "", reasoning: "", toolCalls: [], truncated: false };
   const text = (t?: string) => t && ((out.content += t), opts.onText?.(t));
@@ -295,6 +297,7 @@ export type FimRequest = {
 export type FimTarget = { kind: "llama"; url: string } | { kind: "ollama"; url: string; model: string };
 
 export async function infill(t: FimTarget, r: FimRequest): Promise<string> {
+  assertReachable(t.url);
   const nPredict = r.singleLine ? 48 : 128;
   const stop = r.singleLine ? ["\n"] : ["\n\n\n"];
   const [path, body] =
@@ -327,6 +330,7 @@ export async function infill(t: FimTarget, r: FimRequest): Promise<string> {
 export type EmbedTarget = FimTarget;
 
 export async function embed(t: EmbedTarget, input: string[], signal?: AbortSignal): Promise<Float32Array[]> {
+  assertReachable(t.url);
   const [path, body] = t.kind === "llama" ? ["/v1/embeddings", { input }] : ["/api/embed", { model: t.model, input }];
   const res = await fetch(t.url + path, {
     method: "POST",

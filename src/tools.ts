@@ -4,13 +4,23 @@ import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node
 import type { Browser } from "./browser.ts";
 import { applyEdit } from "./edit.ts";
 import type { ToolSpec } from "./llm.ts";
+import { sandboxed, type SandboxMode } from "./sandbox.ts";
 import { type CodeIndex, isBinary, listFiles } from "./search.ts";
 
 export type Approval =
   | { kind: "edit"; path: string; before: string; after: string }
-  | { kind: "command"; command: string }
-  | { kind: "browser"; action: string; origin: string }
+  | { kind: "command"; command: string; /** Asked instead of the usual question. */ why?: string }
+  | { kind: "browser"; action: string; origin: string; /** Only looks at a page, without clicking or typing. */ opens: boolean }
+  | { kind: "plan"; text: string }
   | { kind: "mcp"; server: string; tool: string; args: string };
+
+/** What "always allow" remembers: all edits, but commands only word for word and browsing only per site. */
+export function approvalKey(r: Approval): string {
+  return r.kind === "edit" || r.kind === "plan" ? r.kind : r.kind === "command" ? `command ${r.command}` : r.kind === "browser" ? `browser ${r.origin}` : `mcp ${r.server} ${r.tool}`;
+}
+export function approvalText(r: Approval): string {
+  return r.kind === "edit" ? r.path : r.kind === "plan" ? r.text : r.kind === "command" ? r.command : r.kind === "browser" ? r.action : r.args;
+}
 
 export type FileAccess = {
   /** Returns null when the file does not exist. */
@@ -27,6 +37,10 @@ export type ToolContext = {
   signal?: AbortSignal;
   /** Refuses anything that changes files, runs programs or opens pages. */
   readOnly?: boolean;
+  sandbox?: { mode: SandboxMode; secrets: string[] };
+  /** Looks for mistakes after the model has changed files. Returns them, or nothing if all is well. */
+  check?(): Promise<string>;
+  beforeCommand?(command: string): Promise<void>;
   /** Tools from MCP servers and skills. Returns null for a name it does not know. */
   external?(name: string, args: Record<string, any>): Promise<string> | null;
 };
@@ -87,10 +101,11 @@ function killTree(pid: number, signal: "SIGTERM" | "SIGKILL") {
   } catch {}
 }
 
-export function runShell(command: string, cwd: string, opts: { signal?: AbortSignal; timeout?: number } = {}): Promise<{ code: number | null; output: string; note: string }> {
+export function runShell(command: string, cwd: string, opts: { signal?: AbortSignal; timeout?: number; sandbox?: ToolContext["sandbox"] } = {}): Promise<{ code: number | null; output: string; note: string }> {
   return new Promise((done) => {
     const [shell, args] = windows ? ["powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command]] : [process.env.SHELL || "/bin/sh", ["-c", command]];
-    const child = spawn(shell, args, {
+    const [file, argv] = opts.sandbox ? sandboxed(shell, args, cwd, opts.sandbox.mode, opts.sandbox.secrets) : [shell, args];
+    const child = spawn(file, argv, {
       cwd,
       detached: !windows,
       windowsHide: true,
@@ -160,7 +175,7 @@ async function save(ctx: ToolContext, abs: string, rel: string, before: string |
 }
 
 export async function runTool(name: string, args: Record<string, any>, ctx: ToolContext): Promise<string> {
-  if (ctx.readOnly && !["list_files", "read_file", "search_text", "search_code"].includes(name)) throw new ToolError("Only reading is possible here. Answer with what you know.");
+  if (ctx.readOnly && !["list_files", "read_file", "search_text", "search_code"].includes(name)) throw new ToolError("Only reading is possible right now, so nothing was changed. Answer without this tool.");
   const external = REQUIRED.has(name) ? null : ctx.external?.(name, args);
   if (external) return clip(await external, 20_000);
   const required = REQUIRED.get(name);
@@ -245,9 +260,12 @@ export async function runTool(name: string, args: Record<string, any>, ctx: Tool
     case "run_command": {
       const verdict = await ctx.approve({ kind: "command", command: args.command });
       if (!verdict.ok) throw new ToolError(`The user did not allow this command.${verdict.reason ? ` They said: ${verdict.reason}` : ""}`);
-      const r = await runShell(args.command, ctx.root, { signal: ctx.signal });
+      await ctx.beforeCommand?.(args.command);
+      const r = await runShell(args.command, ctx.root, { signal: ctx.signal, sandbox: ctx.sandbox });
       const status = r.note || (r.code === 0 ? "succeeded" : `failed with exit code ${r.code}`);
-      return `Command ${status}.\n${clip(r.output.trim(), 10_000) || "(no output)"}`;
+      const blocked = ctx.sandbox && ctx.sandbox.mode !== "off" && r.code !== 0 && /operation not permitted|could not resolve host|ENOTFOUND|EPERM/i.test(r.output);
+      const hint = blocked ? `\nCommands run in a sandbox here: they can only write inside the project${ctx.sandbox!.mode === "local" ? " and cannot use the internet" : ""}. If the task needs more, tell the user.` : "";
+      return `Command ${status}.\n${clip(r.output.trim(), 10_000) || "(no output)"}${hint}`;
     }
     case "browser_open": {
       let url: URL;
@@ -257,7 +275,7 @@ export async function runTool(name: string, args: Record<string, any>, ctx: Tool
         throw new ToolError(`${args.url} is not a valid URL.`);
       }
       if (!/^https?:$/.test(url.protocol)) throw new ToolError("Only http and https URLs can be opened.");
-      await approveBrowser(ctx, `Open ${url.href}`, url.origin);
+      await approveBrowser(ctx, `Open ${url.href}`, url.origin, true);
       return clip(await ctx.browser.open(url.href), 9000);
     }
     case "browser_read":
@@ -276,7 +294,7 @@ export async function runTool(name: string, args: Record<string, any>, ctx: Tool
   throw new ToolError(`Unhandled tool ${name}.`);
 }
 
-async function approveBrowser(ctx: ToolContext, action: string, origin: string) {
-  const verdict = await ctx.approve({ kind: "browser", action, origin });
+async function approveBrowser(ctx: ToolContext, action: string, origin: string, opens = false) {
+  const verdict = await ctx.approve({ kind: "browser", action, origin, opens });
   if (!verdict.ok) throw new ToolError(`The user did not allow this browser action.${verdict.reason ? ` They said: ${verdict.reason}` : ""}`);
 }

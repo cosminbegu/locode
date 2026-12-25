@@ -37,7 +37,9 @@
         <div id="review" hidden>
           <header><strong id="reviewTitle"></strong></header>
           <div id="diff"></div>
+          <p id="reviewOutside" class="outside" hidden></p>
           <pre id="reviewText"></pre>
+          <textarea id="planText" aria-label="Plan" spellcheck="false" hidden></textarea>
           <footer>
             <button id="yes" class="primary">Allow</button>
             <button id="always"></button>
@@ -71,6 +73,7 @@
           </button>
           <label id="allowLabel" title="Let the model edit files, run commands and use the browser in this project without asking"><input type="checkbox" id="allowAll" /> Allow all</label>
           <label title="Slower, more careful replies"><input type="checkbox" id="think" /> Think</label>
+          <label title="The model shows you its plan, and changes nothing until you agree"><input type="checkbox" id="plan" /> Plan</label>
           <button id="undo" title="Revert the files changed by the last request">Undo</button>
           <button id="history" title="Open an earlier conversation">History</button>
           <button id="new">New chat</button>
@@ -93,7 +96,7 @@
         </form>
       </section>
     </main>
-    <footer id="status"><button id="terminalButton">Terminal</button><span id="where"></span><span id="info"></span><span id="online" title="Your messages and the files the model reads are sent to this service"></span><button id="context" title="Summarize the conversation to free up context"></button><span id="release"></span></footer>
+    <footer id="status"><button id="terminalButton">Terminal</button><button id="gitButton" title="Changes and checkpoints"></button><span id="where"></span><span id="info"></span><span id="online" title="Your messages and the files the model reads are sent to this service"></span><button id="offline" aria-pressed="false"></button><button id="context" title="Summarize the conversation to free up context"></button><span id="release"></span></footer>
     <section id="settings" class="sheet" aria-label="Settings" hidden>
       <div class="page">
         <header><h1>Settings</h1><button id="closeSettings">Done</button></header>
@@ -130,6 +133,21 @@
           <label>Instructions <textarea id="promptText" rows="8"></textarea></label>
           <p class="hint">These guide the model but do not change what it was trained to do. How freely it answers depends on the model you load.</p>
         </div>
+        <h2>This project</h2>
+        <div class="grid">
+          <label for="setCheckOn">Check the project after the model changes files, and let it fix what it broke</label><input id="setCheckOn" type="checkbox" />
+          <label for="setCheck">Command that finds mistakes</label><input id="setCheck" spellcheck="false" placeholder="None found. Example: npm run check" />
+          <label for="setScope">Systems you are authorized to test, one per line. Other lines are notes for the model</label><textarea id="setScope" rows="4" spellcheck="false" placeholder="*.example.com&#10;10.20.0.0/16&#10;Testing is allowed until 31 March"></textarea>
+        </div>
+        <p id="scopeState" class="hint"></p>
+        <div class="actions"><button id="activityReport" type="button">Open activity report</button></div>
+        <p class="hint">locode records every command, file change and page the model used in this project, and whether you allowed it. Commands are recorded word for word, including any passwords in them.</p>
+        <h2>What the model may do</h2>
+        <div class="grid">
+          <label for="setBrowser">Web pages</label><select id="setBrowser"><option value="ask">Always ask</option><option value="open">Open pages without asking</option><option value="all">Open, click and type without asking</option></select>
+          <label for="setSandbox">Limits for commands the model runs</label><select id="setSandbox"><option value="off">None</option><option value="files">Can only write in this project</option><option value="local">Can only write in this project, no internet</option></select>
+        </div>
+        <p id="sandboxHint" class="hint"></p>
         <h2>Model profiles</h2>
         <p>Give one model its own settings. They apply whenever you use that model, in every project. Empty fields follow the general settings.</p>
         <div class="grid">
@@ -166,6 +184,39 @@
           <label for="setUrls">Chat server addresses, one per line</label><textarea id="setUrls" rows="3" spellcheck="false"></textarea>
           <label for="setModels">Folders with .gguf models, one per line</label><textarea id="setModels" rows="2" spellcheck="false"></textarea>
         </div>
+      </div>
+    </section>
+    <section id="git" class="sheet" aria-label="Changes and checkpoints" hidden>
+      <div class="columns">
+        <div class="side">
+          <header><h1>Changes</h1><button id="closeGit">Done</button></header>
+          <div id="gitRepo">
+            <div class="actions">
+              <button id="gitBranch" title="Switch branch"></button>
+              <button id="gitPull" title="Get new commits from the remote repository">Pull</button>
+              <button id="gitPush" title="Send your commits to the remote repository">Push</button>
+              <span id="gitBusy" class="hint"></span>
+            </div>
+            <form id="gitNew" class="actions" hidden><input id="gitNewName" aria-label="Name of the new branch" placeholder="new-branch-name" spellcheck="false" /><button class="primary">Create</button></form>
+            <p id="gitAway" class="hint"></p>
+            <div id="gitChanges"></div>
+            <textarea id="gitMessage" rows="3" aria-label="Commit message" placeholder="Describe the change"></textarea>
+            <div class="actions">
+              <button id="gitCommit" class="primary">Commit</button>
+              <button id="gitSuggest" title="The current model reads the chosen changes and writes a message">Write it for me</button>
+            </div>
+          </div>
+          <div id="gitNone" hidden>
+            <p>This project has no Git repository yet. Checkpoints work without one.</p>
+            <button id="gitInit">Create a repository</button>
+          </div>
+          <h2>Checkpoints</h2>
+          <p class="hint">Copies of the project from before each request and command. Files that Git ignores and files over 20 MB are not included.</p>
+          <div id="points"></div>
+          <h2>Latest commits</h2>
+          <div id="gitLog"></div>
+        </div>
+        <div class="main"><p id="gitNote" class="hint"></p><div id="gitDiff" hidden></div></div>
       </div>
     </section>
     <section id="compare" class="sheet" aria-label="Compare models" hidden>

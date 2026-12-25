@@ -4,6 +4,12 @@ import type { Backend } from "./llm.ts";
 export type Service = { name: string; url: string; key: string; models: ServiceModel[]; context: number };
 export type ServiceModel = { id: string; context?: number; vision?: boolean };
 
+/** While offline is on, nothing in the app may contact an address outside this computer or its network. */
+export const network = { offline: false };
+export function assertReachable(url: string) {
+  if (network.offline && !isPrivate(url)) throw new Error(`Offline is on, so ${new URL(url).host} was not contacted. Switch it off in the bar at the bottom.`);
+}
+
 /** Accepts what people copy from documentation, including the address of the chat endpoint itself. */
 export function cleanUrl(typed: string): string {
   let url: URL;
@@ -49,6 +55,7 @@ export function explain(status: number, body: string, who: string): string {
 }
 
 async function listAt(url: string, key: string, who: string): Promise<ServiceModel[] | null> {
+  assertReachable(url);
   const res = await fetch(`${url}/models`, { headers: key ? { Authorization: `Bearer ${key}` } : {}, signal: AbortSignal.timeout(20_000) });
   if (res.status === 401 || res.status === 403) throw new Error(explain(res.status, await res.text(), who));
   if (!res.ok) return null;

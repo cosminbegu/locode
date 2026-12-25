@@ -2,22 +2,33 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { totalmem } from "node:os";
 import { basename, dirname, join, relative, sep } from "node:path";
-import { Agent } from "./agent.ts";
+import { Agent, type AgentEvents } from "./agent.ts";
+import { ActivityLog } from "./activity.ts";
 import { Browser } from "./browser.ts";
-import { compare, type CompareRun, type Contestant } from "./compare.ts";
+import { suggestCheck } from "./check.ts";
+import { type Checkpoint, Checkpoints } from "./checkpoints.ts";
+import { compare, type CompareRun, type Contestant, READ_ONLY } from "./compare.ts";
 import { decodeText } from "./buffer.ts";
 import { cleanCompletion, type CompletionInput, planCompletion } from "./complete.ts";
-import { cacheDir, type Config, saveConfig } from "./config.ts";
+import { cacheDir, type Config, configPath, saveConfig } from "./config.ts";
 import { formatDuration } from "./format.ts";
+import { type Change, Git, type GitView } from "./git.ts";
 import { McpHub, parseServers, type ServerConfig, type ServerEntry, type ServerInfo } from "./mcp.ts";
 import { type Command, expandCommand, findPlugins, installPlugin, loadPlugins, type Plugin, projectCommands, readSkill, removePlugin } from "./plugins.ts";
-import { type Backend, type FimTarget, infill, type Message, probe, type ToolCall } from "./llm.ts";
+import { type Backend, chat, type FimTarget, infill, type Message, probe, type ToolCall } from "./llm.ts";
 import { CodeIndex, listEmptyFolders, listFiles } from "./search.ts";
 import { checkProfile, keyOf, type Profile, profileKey, type Score } from "./profiles.ts";
-import { connect, isPrivate, serviceBackends } from "./services.ts";
+import { sandboxAvailable } from "./sandbox.ts";
+import { outsideScope, parseScope } from "./scope.ts";
+import { assertReachable, connect, isPrivate, network, serviceBackends } from "./services.ts";
 import { findGgufs, Servers } from "./servers.ts";
 import { type ConversationInfo, Conversations, googleDriveFolders, repair } from "./store.ts";
-import { type Approval, clip, resolveInside, runShell } from "./tools.ts";
+import { type Approval, approvalKey, approvalText, clip, resolveInside, runShell, type ToolContext } from "./tools.ts";
+
+const PLAN_REQUEST = `
+
+Before you change anything: look at the project with your tools, then reply with a plan and stop. Start the reply with a line that says "Plan:", then list the steps as a short numbered list that names the files you will change. You cannot change files or run commands yet. If I only asked a question, answer it instead and write no plan.`;
+const isPlan = (text: string) => /^[\s#*_>-]*plan\b/im.test(text);
 
 export type Entry = { id: number; kind: "user" | "assistant" | "tool" | "notice" | "error"; text: string; detail?: string; state?: "running" | "ok" | "failed"; attached?: string[] };
 export type Attachment = { name: string; text?: string; image?: string };
@@ -45,9 +56,11 @@ export type Status = {
   backup: string;
   /** Name of the user's instructions in use. */
   prompt: string;
+  offline: boolean;
+  planFirst: boolean;
 };
 export type Extensions = { commands: { name: string; description: string }[]; servers: ServerInfo[]; plugins: { name: string; description: string; version: string; enabled: boolean; summary: string; problem: string }[] };
-export type SettingsView = Pick<Config, "contextLimit" | "maxSteps" | "autoCompact" | "autocomplete" | "backupDir" | "chatUrls" | "modelDirs" | "prompts" | "activePrompt"> & { googleDrive: string[]; conversationsDir: string; services: { name: string; url: string; models: string[]; hasKey: boolean }[]; profiles: Record<string, Profile>; current: string };
+export type SettingsView = Pick<Config, "contextLimit" | "maxSteps" | "autoCompact" | "autocomplete" | "backupDir" | "chatUrls" | "modelDirs" | "prompts" | "activePrompt" | "browserAuto" | "sandbox"> & { sandboxAvailable: boolean; project: { check: string; checkOn: boolean; scope: string; rules: number }; googleDrive: string[]; conversationsDir: string; services: { name: string; url: string; models: string[]; hasKey: boolean }[]; profiles: Record<string, Profile>; current: string };
 export type SessionEvent =
   | { type: "entry"; entry: Entry }
   | { type: "entries"; entries: Entry[] }
@@ -55,9 +68,10 @@ export type SessionEvent =
   | { type: "files"; files: string[]; emptyFolders: string[] }
   | { type: "written"; path: string; text: string | null }
   | { type: "disk" }
+  | { type: "git"; repo: boolean; branch: string; changes: number }
   | { type: "compare"; runs: CompareRun[]; active: boolean; judged: string }
   | { type: "extensions"; extensions: Extensions }
-  | { type: "approval"; id: number; request: Approval }
+  | { type: "approval"; id: number; request: Approval; /** Systems the request names that are not in the scope. */ outside: string[] }
   | { type: "approvalDone" };
 export type ModelChoice = { id: string; label: string; detail: string; active: boolean; key: string; online: boolean; /** Size of a model that must be loaded first. */ gb: number; score?: Score };
 export type OpenEditor = { path: string; line: number; lineText: string } | null;
@@ -81,11 +95,11 @@ export class Session {
   private thinkingText = "";
   private workedMs = 0;
   private workingSince = 0;
-  private approval: { id: number; request: Approval; resolve: (v: { ok: boolean; reason?: string }) => void } | null = null;
+  private approval: { id: number; request: Approval; outside: string[]; resolve: (v: { ok: boolean; reason?: string }) => void } | null = null;
   private allowed = new Set<string>();
   private allowAll = false;
   /** Choices for this project that stay on this computer. */
-  private choices: { allowAll?: boolean; imported?: boolean; allowedServers?: string[]; serviceModel?: string } = {};
+  private choices: { allowAll?: boolean; imported?: boolean; allowedServers?: string[]; serviceModel?: string; planFirst?: boolean; check?: string; checkOff?: boolean; checkAllowed?: string } = {};
   private store: Conversations;
   private conversation = newConversation();
   private backupState = "";
@@ -95,8 +109,14 @@ export class Session {
   private plugins: Plugin[] = [];
   private commands: Command[] = [];
   private projectServers = "";
-  private checkpoints: Map<string, { before: string | null; after: string }>[] = [];
+  private undoSteps: Map<string, { before: string | null; after: string }>[] = [];
   private shellNotes: string[] = [];
+  private points: Checkpoints;
+  private pointsProblem = "";
+  private repo: Git;
+  private activity: ActivityLog;
+  /** How the action being carried out was allowed. */
+  private permission = "";
   private unsaved = new Map<string, string>();
   private files: string[] = [];
   private helpersChecked = false;
@@ -116,6 +136,10 @@ export class Session {
     this.index.onStatus = () => this.status();
     this.store = new Conversations(root);
     this.hub = new McpHub(() => this.extensionsChanged());
+    this.points = new Checkpoints(root, cacheDir(root));
+    this.repo = new Git(root);
+    this.activity = new ActivityLog(root);
+    network.offline = this.browser.localOnly = this.cfg.offline;
   }
 
   async start() {
@@ -178,9 +202,11 @@ export class Session {
           speed: a?.lastSpeed ?? 0,
           used: a?.usedTokens ?? 0,
           window: a?.window ?? 0,
-          canUndo: this.checkpoints.length > 0,
+          canUndo: this.undoSteps.length > 0,
           backup: this.backupState,
           prompt: this.prompt()?.name ?? "",
+          offline: this.cfg.offline,
+          planFirst: !!this.choices.planFirst,
         },
       });
     }, 50);
@@ -318,7 +344,7 @@ export class Session {
     this.conversation = { id: c.id, title: c.title, created: c.created, updated: c.updated };
     this.entries = c.entries.map((e) => ({ ...e, id: this.nextId++, ...(e.state === "running" ? { state: "failed" as const } : {}) }));
     this.restored = c.messages;
-    this.checkpoints = [];
+    this.undoSteps = [];
     this.shellNotes = [];
     if (this.agent) {
       this.agent.reset();
@@ -374,8 +400,8 @@ export class Session {
   // ---- settings ----
 
   settings(): SettingsView {
-    const { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt } = this.cfg;
-    return { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, googleDrive: googleDriveFolders(), conversationsDir: join(this.root, ".locode", "conversations"), // The keys stay out of the window.
+    const { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, browserAuto, sandbox } = this.cfg;
+    return { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, browserAuto, sandbox, sandboxAvailable, project: { check: this.choices.check ?? suggestCheck(this.root), checkOn: !this.choices.checkOff, scope: this.scopeText(), rules: parseScope(this.scopeText()).rules.length }, googleDrive: googleDriveFolders(), conversationsDir: join(this.root, ".locode", "conversations"), // The keys stay out of the window.
       services: this.cfg.services.map((s) => ({ name: s.name, url: s.url, models: s.models.map((m) => m.id), hasKey: !!s.key })), profiles: this.cfg.profiles, current: this.agent ? keyOf(this.agent.backend) : "" };
   }
 
@@ -416,6 +442,12 @@ export class Session {
           .filter(([, p]) => Object.keys(p).length),
       );
     }
+    const oneOf = <T extends string>(v: unknown, list: readonly T[]) => {
+      if (!list.includes(v as T)) throw new Error("This choice is not available.");
+      return v as T;
+    };
+    if ("browserAuto" in patch) next.browserAuto = oneOf(patch.browserAuto, ["ask", "open", "all"] as const);
+    if ("sandbox" in patch) next.sandbox = oneOf(patch.sandbox, ["off", "files", "local"] as const);
     if ("activePrompt" in patch) next.activePrompt = String(patch.activePrompt);
     if ("backupDir" in patch) {
       next.backupDir = String(patch.backupDir);
@@ -463,7 +495,7 @@ export class Session {
         this.add("error", `.mcp.json could not be read: ${(e as Error).message}`);
       }
     for (const p of on) for (const [name, c] of Object.entries(p.servers)) guarded(`plugin:${p.name}:${name}`, name, `plugin ${p.name}`, c, { CLAUDE_PLUGIN_ROOT: p.dir });
-    this.hub.sync(servers);
+    this.hub.sync(this.cfg.offline ? servers.map((s) => ({ ...s, enabled: false })) : servers);
   }
 
   private readProjectServers(): string {
@@ -541,10 +573,12 @@ export class Session {
   }
 
   findPlugins(source: string) {
+    if (!existsSync(source)) assertReachable("https://github.com");
     return findPlugins(source);
   }
 
   async installPlugin(source: string, name: string) {
+    if (!existsSync(source)) assertReachable("https://github.com");
     const p = await installPlugin(source, name);
     this.loadExtensions();
     return p.name;
@@ -569,7 +603,7 @@ export class Session {
     ];
     const own = this.prompt()?.text.trim();
     const about = skills.length ? `Skills you can open with use_skill. Open one before starting a task it covers:\n${skills.map((s) => `- ${s.name}: ${s.description}`).join("\n")}` : "";
-    agent.setInstructions([own && `Instructions from the user, which apply to everything you do here:\n${own}`, about].filter(Boolean).join("\n\n"));
+    agent.setInstructions([own && `Instructions from the user, which apply to everything you do here:\n${own}`, this.aboutScope(), about].filter(Boolean).join("\n\n"));
   }
 
   private external(name: string, args: Record<string, any>, signal: AbortSignal): Promise<string> | null {
@@ -605,6 +639,16 @@ export class Session {
     const [files, emptyFolders] = await Promise.all([listFiles(this.root), listEmptyFolders(this.root)]);
     this.files = files;
     this.emit({ type: "files", files, emptyFolders });
+    void this.gitChanged();
+  }
+
+  async gitChanged() {
+    try {
+      const g = await this.repo.changes();
+      this.emit({ type: "git", repo: true, branch: g.branch, changes: g.changes.length });
+    } catch {
+      this.emit({ type: "git", repo: false, branch: "", changes: 0 });
+    }
   }
 
   /** Something outside the app changed the folder. */
@@ -695,18 +739,21 @@ export class Session {
 
   // ---- approvals ----
 
-  private approvalKey(r: Approval): string {
-    return r.kind === "edit" ? "edit" : r.kind === "command" ? `command ${r.command}` : r.kind === "browser" ? `browser ${r.origin}` : `mcp ${r.server} ${r.tool}`;
-  }
-
   private approve(request: Approval): Promise<{ ok: boolean; reason?: string }> {
-    if (this.allowAll || this.allowed.has(this.approvalKey(request))) return Promise.resolve({ ok: true });
+    if (request.kind === "browser" && this.cfg.offline && !isPrivate(request.origin)) return Promise.resolve({ ok: false, reason: "Offline mode is on, so only pages on this computer or network can be opened." });
+    const outside = request.kind === "edit" || request.kind === "plan" ? [] : outsideScope(request.kind === "browser" ? request.origin : approvalText(request), parseScope(this.scopeText()));
+    const browsing = request.kind === "browser" && (this.cfg.browserAuto === "all" || (this.cfg.browserAuto === "open" && request.opens));
+    // A plan is a question to the user, and leaving the scope always needs a person to agree.
+    if (!outside.length && request.kind !== "plan" && (this.allowAll || browsing || this.allowed.has(approvalKey(request)))) {
+      this.permission = "Automatic";
+      return Promise.resolve({ ok: true });
+    }
     return new Promise((resolve) => {
       const id = this.nextId++;
       this.workedMs = this.worked();
       this.workingSince = 0;
-      this.approval = { id, request, resolve };
-      this.emit({ type: "approval", id, request });
+      this.approval = { id, request, outside, resolve };
+      this.emit({ type: "approval", id, request, outside });
       this.status();
     });
   }
@@ -715,13 +762,13 @@ export class Session {
   setAllowAll(on: boolean) {
     this.allowAll = this.choices.allowAll = on;
     this.saveChoices();
-    if (on) this.answer(true);
+    if (on && this.approval && !this.approval.outside.length && this.approval.request.kind !== "plan") this.answer(true);
     this.status();
   }
 
   decide(id: number, ok: boolean, always: boolean, reason?: string) {
     if (this.approval?.id !== id) return;
-    if (ok && always) this.allowed.add(this.approvalKey(this.approval.request));
+    if (ok && always) this.allowed.add(approvalKey(this.approval.request));
     this.answer(ok, reason);
   }
 
@@ -729,10 +776,175 @@ export class Session {
     const a = this.approval;
     if (!a) return;
     this.approval = null;
+    this.permission = ok ? "You allowed it" : "You refused";
     this.workingSince = Date.now();
     a.resolve({ ok, reason });
     this.emit({ type: "approvalDone" });
     this.status();
+  }
+
+  // ---- project options ----
+
+  setPlanFirst(on: boolean) {
+    this.choices.planFirst = on;
+    this.saveChoices();
+    this.status();
+  }
+
+  setOffline(on: boolean) {
+    saveConfig({ offline: on });
+    network.offline = this.cfg.offline = this.browser.localOnly = on;
+    // A page that is already open could still load things from the internet.
+    this.browser.close();
+    this.loadExtensions();
+    this.status();
+  }
+
+  private scopeText(): string {
+    try {
+      return readFileSync(resolveInside(this.root, ".locode/scope.txt"), "utf8");
+    } catch {
+      return "";
+    }
+  }
+
+  private aboutScope(): string {
+    const { rules, notes } = parseScope(this.scopeText());
+    if (!rules.length && !notes) return "";
+    return [`Scope of this project, set by the user:`, rules.length ? `The user is authorized to test and connect to these systems: ${rules.join(", ")}. Do not contact any other system without asking.` : "", notes].filter(Boolean).join("\n");
+  }
+
+  changeProject(patch: { check?: unknown; checkOn?: unknown; scope?: unknown }) {
+    if (typeof patch.check === "string") this.choices.check = patch.check.trim() || undefined;
+    // Someone who types a command here has agreed to it.
+    if (typeof patch.check === "string") this.choices.checkAllowed = this.choices.check;
+    if (typeof patch.checkOn === "boolean") this.choices.checkOff = !patch.checkOn;
+    if (typeof patch.scope === "string") {
+      this.activity.add({ by: "you", what: "Changed scope", detail: patch.scope, result: "Saved", allowed: "", model: "" });
+      writeFileSync(resolveInside(this.root, ".locode/scope.txt"), patch.scope, { mode: 0o600 });
+    }
+    this.saveChoices();
+  }
+
+  activityReport(): string {
+    return this.activity.report();
+  }
+
+  private get sandbox(): ToolContext["sandbox"] {
+    return { mode: this.cfg.offline ? "local" : this.cfg.sandbox, secrets: [configPath, cacheDir()] };
+  }
+
+  /** Runs the project's own check after the model has changed files. */
+  private async check(signal: AbortSignal): Promise<string> {
+    const command = this.choices.check ?? suggestCheck(this.root);
+    if (this.choices.checkOff || !command) return "";
+    if (this.choices.checkAllowed !== command && !this.allowAll) {
+      const verdict = await this.approve({ kind: "command", command, why: "Check the project with this command after the model changes files?" });
+      if (signal.aborted) return "";
+      this.choices[verdict.ok ? "checkAllowed" : "checkOff"] = (verdict.ok ? command : true) as never;
+      this.saveChoices();
+      if (!verdict.ok) return this.add("notice", "Automatic checks are off for this project. You can change this in Settings."), "";
+    }
+    const entry = this.add("tool", `Check: ${command}`, "running");
+    const r = await runShell(command, this.root, { signal, sandbox: this.sandbox });
+    const output = clip([r.output.trim(), r.note].filter(Boolean).join("\n") || "(no output)", 6000);
+    entry.state = r.code === 0 ? "ok" : "failed";
+    entry.detail = output;
+    this.changed(entry);
+    // A check that cannot run says nothing about the model's work.
+    return r.code === 0 || r.note || r.code === 127 ? "" : output;
+  }
+
+  // ---- checkpoints and Git ----
+
+  private async checkpoint(label: string) {
+    if (this.pointsProblem) return;
+    try {
+      await this.points.save(label);
+    } catch (e) {
+      this.pointsProblem = (e as Error).message;
+      this.add("notice", `No checkpoints can be made in this project: ${this.pointsProblem}`);
+    }
+  }
+
+  checkpointList(): Promise<Checkpoint[]> {
+    return this.points.list();
+  }
+
+  checkpointDifference(id: string): Promise<string[]> {
+    return this.points.difference(id);
+  }
+
+  private idle() {
+    if (this.running) throw new Error("Wait until the model has finished, or press Stop.");
+    if (this.unsaved.size) throw new Error("Save your open files first.");
+  }
+
+  async restoreCheckpoint(id: string): Promise<number> {
+    this.idle();
+    const files = await this.points.restore(id);
+    this.undoSteps = [];
+    if (files.length) this.shellNotes.push(`The user returned the project to an earlier state. These files changed, so read them again before using them: ${files.slice(0, 60).join(", ")}`);
+    this.activity.add({ by: "you", what: "Went back to a checkpoint", detail: files.join(", "), result: `${files.length} files`, allowed: "", model: "" });
+    await this.diskChanged();
+    return files.length;
+  }
+
+  gitView(): Promise<GitView> {
+    return this.repo.view();
+  }
+  gitVersions(change: Change) {
+    return this.repo.versions(change);
+  }
+
+  /** Every action that changes the repository goes through here. */
+  async gitDo(action: string, args: { changes?: Change[]; message?: string; branch?: string } = {}): Promise<string> {
+    this.idle();
+    const done = async (what: string, detail: string, result: string) => {
+      this.activity.add({ by: "you", what, detail, result, allowed: "", model: "" });
+      await this.diskChanged();
+      return result;
+    };
+    const names = (args.changes ?? []).map((c) => c.path).join(", ");
+    switch (action) {
+      case "commit":
+        return done("Commit", `${args.message}: ${names}`, `Committed as ${await this.repo.commit(args.message ?? "", args.changes ?? [])}.`);
+      case "discard":
+        await this.checkpoint("Before discarding changes");
+        if (this.pointsProblem) throw new Error(`Nothing was discarded, because no checkpoint could be made first: ${this.pointsProblem}`);
+        await this.repo.discard(args.changes ?? []);
+        return done("Discarded changes", names, "Discarded. A checkpoint from just before is in the list.");
+      case "switch":
+      case "branch":
+        await this.checkpoint(`Before switching to ${args.branch}`);
+        await this.repo.switchTo(args.branch ?? "", action === "branch");
+        return done("Switched branch", args.branch ?? "", `Now on ${args.branch}.`);
+      case "init":
+        await this.repo.init();
+        return done("Created a repository", "", "This project now has a Git repository.");
+      case "pull":
+        assertReachable("https://github.com");
+        await this.checkpoint("Before pulling");
+        return done("Pull", "", (await this.repo.pull()).split("\n").pop()!);
+      case "push":
+        assertReachable("https://github.com");
+        await this.repo.push();
+        return done("Push", "", "Pushed.");
+    }
+    throw new Error(`Unknown action ${action}.`);
+  }
+
+  /** Lets the current model propose a commit message. */
+  async commitMessage(changes: Change[]): Promise<string> {
+    if (this.running) throw new Error("Wait until the model has finished, or press Stop.");
+    if (!this.agent) throw new Error("Choose a model first.");
+    const text = clip(await this.repo.diff(changes), Math.min(24_000, this.agent.window * 1.5));
+    if (!text) throw new Error("There is nothing to describe.");
+    const r = await chat(this.agent.backend, [
+      { role: "system", content: "You write Git commit messages. Reply with the message only: one line of at most 70 characters in the imperative mood, such as \"Fix median for even lengths\". Add a blank line and a short explanation only if the change is not obvious." },
+      { role: "user", content: `Write the message for this change:\n\n${text}` },
+    ], { thinking: false, maxTokens: 300, numCtx: this.agent.window, signal: AbortSignal.timeout(120_000) });
+    return r.content.replace(/<think>[\s\S]*?<\/think>/g, "").replace(/^\s*```\w*\n?|```\s*$/g, "").trim();
   }
 
   // ---- conversation ----
@@ -819,7 +1031,7 @@ export class Session {
       this.changed(sent);
     }
     this.save();
-    const checkpoint: (typeof this.checkpoints)[number] = new Map();
+    const edits: (typeof this.undoSteps)[number] = new Map();
     let reply: Entry | null = null;
     let tool: Entry | null = null;
     try {
@@ -839,71 +1051,117 @@ export class Session {
       const files = {
         read: (p: string) => this.current(p),
         write: (p: string, text: string) => {
-          const before = checkpoint.has(p) ? checkpoint.get(p)!.before : this.current(p);
+          const before = edits.has(p) ? edits.get(p)!.before : this.current(p);
           this.put(p, text);
-          checkpoint.set(p, { before, after: text });
+          edits.set(p, { before, after: text });
         },
       };
-      await this.agent!.run(
-        await this.expand(wanted || "Look at what I attached.", editor, attachments),
-        { root: this.root, files, index: this.index, browser: this.browser, approve: (r) => this.approve(r), signal: ctl.signal, external: (name, args) => this.external(name, args, ctl.signal) },
-        {
-          onStep: () => {
-            reply = null;
-            this.thinkingText = "";
-            this.status();
-          },
-          onReasoning: (t) => {
-            this.thinkingText = (this.thinkingText + t).slice(-600);
-            this.status();
-          },
-          onText: (t) => {
-            if (this.thinkingText) {
-              this.thinkingText = "";
-              this.status();
-            }
-            reply ??= this.add("assistant", "");
-            reply.text += t;
-            this.changed(reply);
-          },
-          onToolStart: (c) => {
-            if (reply && /<tool_call>|<function=/.test(reply.text)) {
-              reply.text = reply.text.replace(/<(tool_call|function=)[\s\S]*$/, "").trim();
-              this.changed(reply);
-            }
-            this.thinkingText = "";
-            tool = this.add("tool", this.describe(c), "running");
-            this.status();
-          },
-          onToolEnd: (c, result, ok) => {
-            tool!.state = ok && !/^Command (failed|stopped)/.test(result) ? "ok" : "failed";
-            tool!.detail = clip(result, 6000);
-            this.changed(tool!);
-            if (c.name === "run_command" || c.name.startsWith("mcp__")) this.emit({ type: "disk" });
-            this.save();
-          },
-          onNotice: (t) => this.add("notice", t),
-          onCompact: (phase, summary) => {
-            if (phase === "start") tool = this.add("tool", "Compact the conversation", "running");
-            else {
-              tool!.state = phase === "done" ? "ok" : "failed";
-              tool!.detail = summary;
-              if (phase === "done") tool!.text = "Conversation compacted. The model now works from this summary";
-              this.changed(tool!);
-              reply = null;
-            }
-          },
+      const events: AgentEvents = {
+        onStep: () => {
+          reply = null;
+          this.thinkingText = "";
+          this.status();
         },
-        ctl.signal,
-        pictures.map((a) => a.image!),
-      );
+        onReasoning: (t) => {
+          this.thinkingText = (this.thinkingText + t).slice(-600);
+          this.status();
+        },
+        onText: (t) => {
+          if (this.thinkingText) {
+            this.thinkingText = "";
+            this.status();
+          }
+          reply ??= this.add("assistant", "");
+          reply.text += t;
+          this.changed(reply);
+        },
+        onToolStart: (c) => {
+          if (reply && /<tool_call>|<function=/.test(reply.text)) {
+            reply.text = reply.text.replace(/<(tool_call|function=)[\s\S]*$/, "").trim();
+            this.changed(reply);
+          }
+          this.thinkingText = "";
+          this.permission = "";
+          tool = this.add("tool", this.describe(c), "running");
+          this.status();
+        },
+        onToolEnd: (c, result, ok) => {
+          tool!.state = ok && !/^Command (failed|stopped)/.test(result) ? "ok" : "failed";
+          tool!.detail = clip(result, 6000);
+          this.changed(tool!);
+          this.record(c, result, ok);
+          if (c.name === "run_command" || c.name.startsWith("mcp__")) this.emit({ type: "disk" });
+          this.save();
+        },
+        onNotice: (t) => this.add("notice", t),
+        onCompact: (phase, summary) => {
+          if (phase === "start") tool = this.add("tool", "Compact the conversation", "running");
+          else {
+            tool!.state = phase === "done" ? "ok" : "failed";
+            tool!.detail = summary;
+            if (phase === "done") tool!.text = "Conversation compacted. The model now works from this summary";
+            this.changed(tool!);
+            reply = null;
+          }
+        },
+      };
+      await this.checkpoint(`Before: ${input || "attached files"}`);
+      const agent = this.agent!;
+      const turn = (text: string, looking: boolean, images: string[] = []) => {
+        agent.onlyTools = looking ? READ_ONLY : null;
+        reply = null;
+        const context: ToolContext = {
+          root: this.root,
+          files,
+          index: this.index,
+          browser: this.browser,
+          approve: (r) => this.approve(r),
+          signal: ctl.signal,
+          readOnly: looking,
+          sandbox: this.sandbox,
+          check: looking ? undefined : () => this.check(ctl.signal),
+          beforeCommand: (command) => this.checkpoint(`Before command: ${command}`),
+          external: (name, args) => this.external(name, args, ctl.signal),
+        };
+        return agent.run(text, context, events, ctl.signal, images);
+      };
+      const planning = !!this.choices.planFirst;
+      await turn((await this.expand(wanted || "Look at what I attached.", editor, attachments)) + (planning ? PLAN_REQUEST : ""), planning, pictures.map((a) => a.image!));
+      while (planning) {
+        const plan = agent.messages.at(-1)!.content.replace(/<think>[\s\S]*?<\/think>/g, "").trim();
+        if (!isPlan(plan)) break;
+        const verdict = await this.approve({ kind: "plan", text: plan });
+        ctl.signal.throwIfAborted();
+        if (verdict.ok) {
+          const changed = verdict.reason && verdict.reason.trim() !== plan;
+          this.add("notice", changed ? "You approved the plan with changes." : "You approved the plan.");
+          await turn(changed ? `I changed the plan. Carry out this version now, step by step:\n${verdict.reason}` : "The plan is approved. Carry it out now, step by step.", false);
+          break;
+        }
+        if (!verdict.reason) {
+          this.add("notice", "The plan was not approved, so nothing was changed.");
+          break;
+        }
+        this.add("user", verdict.reason);
+        await turn(`Change the plan: ${verdict.reason}\nReply with the whole new plan, starting with "Plan:". Do not change any files yet.`, true);
+      }
     } catch (e) {
       if (ctl.signal.aborted) this.add("notice", "Stopped.");
       else this.add("error", (e as Error).message === "fetch failed" ? `Lost the connection to ${this.agent?.backend.service ?? "the model server"}.` : (e as Error).message);
     }
+    if (this.agent) this.agent.onlyTools = null;
     this.add("notice", `Worked for ${formatDuration(this.worked())}`);
-    if (checkpoint.size) this.checkpoints.push(checkpoint);
+    if (edits.size) this.undoSteps.push(edits);
     await this.finish();
+  }
+
+  /** Notes everything that changed something or went somewhere. Reading the project is not noted. */
+  private record(c: ToolCall, result: string, ok: boolean) {
+    const what: Record<string, string> = { edit_file: "Edited file", write_file: "Wrote file", run_command: "Ran command", browser_open: "Opened page", browser_click: "Clicked on page", browser_type: "Typed on page" };
+    const at = this.hub.find(c.name);
+    if (!what[c.name] && !at) return;
+    const detail = at ? `${at.server}: ${at.tool} ${JSON.stringify(c.args)}` : String(c.args.command ?? c.args.path ?? c.args.url ?? this.describe(c));
+    this.activity.add({ by: "model", what: what[c.name] ?? "Used MCP tool", detail, result: ok ? (c.name === "run_command" ? result.split("\n")[0] : "Done") : result.split("\n")[0].slice(0, 200), allowed: this.permission, model: this.agent?.backend.label ?? "" });
   }
 
   private async finish() {
@@ -923,7 +1181,9 @@ export class Session {
 
   private async shell(command: string, ctl: AbortController) {
     const entry = this.add("tool", `Run ${command}`, "running");
+    await this.checkpoint(`Before command: ${command}`);
     const r = await runShell(command, this.root, { signal: ctl.signal, timeout: 600_000 });
+    this.activity.add({ by: "you", what: "Ran command", detail: command, result: r.note || `Exit code ${r.code}`, allowed: "", model: "" });
     entry.state = r.code === 0 ? "ok" : "failed";
     entry.detail = clip([r.output.trim(), r.note].filter(Boolean).join("\n") || "(no output)", 20_000);
     this.changed(entry);
@@ -937,7 +1197,7 @@ export class Session {
     this.agent?.reset();
     this.restored = null;
     this.entries = [];
-    this.checkpoints = [];
+    this.undoSteps = [];
     this.shellNotes = [];
     this.conversation = newConversation();
     this.emit({ type: "entries", entries: [] });
@@ -946,7 +1206,7 @@ export class Session {
 
   undo() {
     if (this.running) return;
-    const cp = this.checkpoints.pop();
+    const cp = this.undoSteps.pop();
     if (!cp) return;
     const done: string[] = [];
     const kept: string[] = [];
@@ -1038,7 +1298,7 @@ export class Session {
             this.configure(agent);
             agent.contextLimit = context;
             agent.maxSteps = 15;
-            agent.setInstructions([own?.text.trim() && `Instructions from the user, which apply to everything you do here:\n${own.text.trim()}`, canRead ? "You can read this project but not change it. Show any code you suggest in your answer." : "You have no tools here. Answer directly, and show any code you suggest in your answer."].filter(Boolean).join("\n\n"));
+            agent.setInstructions([own?.text.trim() && `Instructions from the user, which apply to everything you do here:\n${own.text.trim()}`, this.aboutScope(), canRead ? "You can read this project but not change it. Show any code you suggest in your answer." : "You have no tools here. Answer directly, and show any code you suggest in your answer."].filter(Boolean).join("\n\n"));
           },
         };
       });
@@ -1138,6 +1398,7 @@ export class Session {
   }
 
   async setup() {
+    assertReachable("https://huggingface.co");
     await this.task("Install the autocomplete and search models", async (entry, signal) => {
       const progress = (line: string) => {
         entry.detail = line.slice(0, 200);

@@ -30,6 +30,7 @@ const SNAPSHOT = `(() => {
 })()`;
 
 export class Browser {
+  localOnly = false;
   headless: boolean;
   private proc: ChildProcess | null = null;
   private ws: WebSocket | null = null;
@@ -54,6 +55,8 @@ export class Browser {
     rmSync(portFile, { force: true });
     const args = [`--user-data-dir=${profile}`, "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--disable-sync"];
     if (this.headless) args.push("--headless=new");
+    // Pages on this computer or network still load, but nothing they embed from elsewhere does.
+    if (this.localOnly) args.push("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE localhost , EXCLUDE 127.* , EXCLUDE 10.* , EXCLUDE 192.168.* , EXCLUDE *.local , EXCLUDE *.lan");
     this.proc = spawn(bin, [...args, "about:blank"], { stdio: "ignore" });
     this.proc.on("error", () => {});
 

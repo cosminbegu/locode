@@ -4,6 +4,7 @@ import "@xterm/xterm/css/xterm.css";
 import * as monaco from "monaco-editor";
 import { formatDuration } from "../src/format.ts";
 import { createCompare, scoreText } from "./compare.ts";
+import { createGit } from "./git.ts";
 import { createSettings } from "./settings.ts";
 import type { TerminalEvent, TerminalId } from "./terminal.ts";
 import type { Attachment, Entry, ModelChoice, SessionEvent, SettingsView, Status } from "../src/session.ts";
@@ -428,6 +429,10 @@ function drawStatus(s: Status) {
   $("online").textContent = s.online && `Online: ${s.online}`;
   $("model").title = s.model ? `${s.model} (click to change)` : "No model is running";
   $<HTMLInputElement>("think").checked = s.thinking;
+  $<HTMLInputElement>("plan").checked = s.planFirst;
+  $("offline").textContent = s.offline ? "Offline on" : "Offline off";
+  $("offline").setAttribute("aria-pressed", String(s.offline));
+  $("offline").title = s.offline ? `Online models, web pages, MCP servers and downloads are blocked.${mac ? " Commands from the model have no internet either." : " Commands from the model can still use the internet."} Click to switch off` : "Block everything that leaves this computer or its network";
   $<HTMLInputElement>("allowAll").checked = s.allowAll;
   $("allowLabel").classList.toggle("on", s.allowAll);
   $<HTMLButtonElement>("undo").disabled = !s.canUndo || !!s.running;
@@ -638,6 +643,7 @@ function rank(query: string, list: string[], limit: number): string[] {
 
 const OWN: Record<string, { description: string; run: (rest: string) => unknown }> = {
   compact: { description: "Summarize the conversation to free up context. Add words to say what to keep", run: (rest) => call("compact", rest) },
+  changes: { description: "See and commit changes, or go back to a checkpoint", run: () => gitPage.show() },
   compare: { description: "Send one prompt to several models and see the answers side by side", run: () => comparison.show() },
   history: { description: "Open an earlier conversation", run: () => showHistory() },
   new: { description: "Start a new conversation", run: () => call("newChat") },
@@ -873,14 +879,22 @@ $("terminalSplit").onpointerdown = (down) => {
 // ---- approvals ----
 
 let reviewing = 0;
+let planning = false;
 function showApproval(e: Extract<SessionEvent, { type: "approval" }>) {
   const q = e.request;
   reviewing = e.id;
-  $("reviewTitle").textContent = q.kind === "edit" ? `Apply this change to ${q.path}?` : q.kind === "command" ? "Run this command?" : q.kind === "browser" ? "Allow this browser action?" : `Allow ${q.tool} from the MCP server ${q.server}?`;
+  $("reviewTitle").textContent = q.kind === "edit" ? `Apply this change to ${q.path}?` : q.kind === "command" ? (q.why ?? "Run this command?") : q.kind === "browser" ? "Allow this browser action?" : q.kind === "plan" ? "Carry out this plan? You can edit it first." : `Allow ${q.tool} from the MCP server ${q.server}?`;
   $("always").textContent = q.kind === "edit" ? "Allow all edits this session" : q.kind === "command" ? "Always allow this exact command" : q.kind === "browser" ? `Always allow on ${q.origin}` : "Allow this tool for this session";
   $("always").title = $("always").textContent!;
+  $("always").hidden = q.kind === "plan" || !!e.outside.length || (q.kind === "command" && !!q.why);
+  $("yes").textContent = q.kind === "plan" ? "Carry it out" : "Allow";
+  $("reason").setAttribute("placeholder", q.kind === "plan" ? "Say what to change in the plan (optional)" : "Tell the model what to do instead (optional)");
+  $("reviewOutside").hidden = !e.outside.length;
+  $("reviewOutside").textContent = `Not in the scope of this project: ${e.outside.join(", ")}`;
   $("diff").hidden = q.kind !== "edit";
-  $("reviewText").hidden = q.kind === "edit";
+  $("planText").hidden = q.kind !== "plan";
+  planning = q.kind === "plan";
+  $("reviewText").hidden = q.kind === "edit" || q.kind === "plan";
   $<HTMLInputElement>("reason").value = "";
   $("review").hidden = false;
   if (q.kind === "edit") {
@@ -889,9 +903,10 @@ function showApproval(e: Extract<SessionEvent, { type: "approval" }>) {
     diff.setModel({ original: monaco.editor.createModel(q.before, lang), modified: monaco.editor.createModel(q.after, lang) });
     old?.original.dispose();
     old?.modified.dispose();
-  } else $("reviewText").textContent = q.kind === "command" ? q.command : q.kind === "browser" ? q.action : q.args;
+  } else if (q.kind === "plan") $<HTMLTextAreaElement>("planText").value = q.text;
+  else $("reviewText").textContent = q.kind === "command" ? q.command : q.kind === "browser" ? q.action : q.args;
 }
-const decide = (ok: boolean, always = false) => run(call("decide", reviewing, ok, always, ok ? undefined : $<HTMLInputElement>("reason").value.trim()));
+const decide = (ok: boolean, always = false) => run(call("decide", reviewing, ok, always, ok ? (planning ? $<HTMLTextAreaElement>("planText").value : undefined) : $<HTMLInputElement>("reason").value.trim()));
 $("yes").onclick = () => decide(true);
 $("always").onclick = () => decide(true, true);
 $("no").onclick = () => decide(false);
@@ -962,11 +977,29 @@ const settings = createSettings({
   pick: (title, list) => openPalette(title, (q) => list.filter((o) => `${o.label} ${o.detail}`.toLowerCase().includes(q.toLowerCase()))),
   opened: () => palette.close(),
   chooseModel: () => run(chooseModel()),
+  openFile: (path) => run(openFile(path)),
 });
 
-const comparison = createCompare({ call, toast, markdown, opened: () => (palette.close(), settings.hide()) });
+let gitDiff: monaco.editor.IStandaloneDiffEditor | null = null;
+const gitPage = createGit({
+  call,
+  toast,
+  opened: () => (palette.close(), settings.hide(), comparison.hide()),
+  pick: (title, list) => openPalette(title, (q) => list.filter((o) => o.label.toLowerCase().includes(q.toLowerCase()) || o === list.at(-1))),
+  compare(path, before, after) {
+    gitDiff ??= monaco.editor.createDiffEditor($("gitDiff"), { theme: "locode", automaticLayout: true, readOnly: true, fontSize: 13, minimap: { enabled: false }, hideUnchangedRegions: { enabled: true }, useInlineViewWhenSpaceIsLimited: true });
+    const old = gitDiff.getModel();
+    const lang = monaco.languages.getLanguages().find((l) => l.extensions?.some((x) => path.endsWith(x)))?.id;
+    gitDiff.setModel({ original: monaco.editor.createModel(before, lang), modified: monaco.editor.createModel(after, lang) });
+    old?.original.dispose();
+    old?.modified.dispose();
+  },
+});
+
+const comparison = createCompare({ call, toast, markdown, opened: () => (palette.close(), settings.hide(), gitPage.hide()) });
 
 const commands: Record<string, () => void> = {
+  git: () => (root ? gitPage.show() : toast("Open a folder first.")),
   compare: () => (root ? comparison.show() : toast("Open a folder first.")),
   settings: () => (root ? settings.show() : toast("Open a folder first.")),
   history: () => run(showHistory()),
@@ -1014,6 +1047,9 @@ bridge.onCommand((id) => commands[id]?.());
 $("folder").onclick = $("open").onclick = () => run(call("chooseFolder"));
 $("model").onclick = () => run(chooseModel());
 $("think").onchange = () => run(call("thinking", $<HTMLInputElement>("think").checked));
+$("plan").onchange = () => run(call("planFirst", $<HTMLInputElement>("plan").checked));
+$("gitButton").onclick = commands.git;
+$("offline").onclick = () => run(call("offline", !status?.offline));
 $("swap").onclick = commands.swapSides;
 $("newFile").onclick = commands.newFile;
 $("newFolder").onclick = commands.newFolder;
@@ -1053,6 +1089,7 @@ bridge.onEvent((e: SessionEvent | TerminalEvent | { type: "opened"; root: string
       $("review").hidden = true;
       settings.hide();
       comparison.reset();
+      gitPage.reset();
       $("folder").textContent = root.split(/[\\/]/).pop()!;
       $("folder").title = `${root} (click to open another folder)`;
       $("open").hidden = true;
@@ -1071,6 +1108,9 @@ bridge.onEvent((e: SessionEvent | TerminalEvent | { type: "opened"; root: string
       files = e.files;
       emptyFolders = e.emptyFolders;
       return drawTree();
+    case "git":
+      $("gitButton").textContent = e.repo ? `${e.branch}${e.changes ? ` · ${e.changes} changed` : ""}` : "Checkpoints";
+      return gitPage.changed();
     case "compare":
       return comparison.update(e.runs, e.active, e.judged);
     case "extensions":

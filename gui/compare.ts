@@ -165,6 +165,7 @@ export function createCompare({ call, toast, markdown, opened }: Tools) {
   return {
     show: () => attempt(show()),
     update,
+    hide,
     reset() {
       hide();
       chosen.clear();

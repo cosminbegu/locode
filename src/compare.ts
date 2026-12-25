@@ -27,7 +27,7 @@ export type Contestant = {
   configure(agent: Agent): void;
 };
 
-const READ_ONLY = ["list_files", "read_file", "search_text", "search_code"];
+export const READ_ONLY = ["list_files", "read_file", "search_text", "search_code"];
 
 async function answer(c: Contestant, prompt: string, root: string, ctx: ToolContext, canRead: boolean, signal: AbortSignal, changed: () => void) {
   const { run } = c;

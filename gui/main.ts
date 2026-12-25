@@ -57,8 +57,14 @@ function openFolder(dir: string) {
   win?.setTitle(`${root.split(/[\\/]/).pop()} - locode`);
   send({ type: "opened", root });
   let timer: NodeJS.Timeout | null = null;
+  let gitTimer: NodeJS.Timeout | null = null;
   try {
     watcher = watch(root, { recursive: true }, (_, name) => {
+      if (name && /^\.git[\\/](HEAD|index|MERGE_HEAD)$/.test(String(name))) {
+        if (gitTimer) clearTimeout(gitTimer);
+        gitTimer = setTimeout(() => session === next && void next.gitChanged(), 400);
+        return;
+      }
       if (name && /(^|[\\/])(\.git|node_modules)([\\/]|$)/.test(String(name))) return;
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => session === next && void next.diskChanged(), 400);
@@ -108,7 +114,7 @@ function buildMenu() {
       { role: "editMenu" },
       {
         label: "View",
-        submenu: [cmd("Toggle File Tree", "CmdOrCtrl+B", "toggleTree"), cmd("Swap Files and Chat Sides", undefined, "swapSides"), cmd("Focus Chat", "CmdOrCtrl+L", "focusChat"), cmd("Ask About Selection", "CmdOrCtrl+Shift+L", "askSelection"), sepr, { role: "zoomIn" }, { role: "zoomOut" }, { role: "resetZoom" }, sepr, { role: "togglefullscreen" }, { role: "toggleDevTools" }],
+        submenu: [cmd("Changes and Checkpoints", "CmdOrCtrl+Shift+G", "git"), cmd("Toggle File Tree", "CmdOrCtrl+B", "toggleTree"), cmd("Swap Files and Chat Sides", undefined, "swapSides"), cmd("Focus Chat", "CmdOrCtrl+L", "focusChat"), cmd("Ask About Selection", "CmdOrCtrl+Shift+L", "askSelection"), sepr, { role: "zoomIn" }, { role: "zoomOut" }, { role: "resetZoom" }, sepr, { role: "togglefullscreen" }, { role: "toggleDevTools" }],
       },
       { label: "Run", submenu: [cmd("Run File", "F5", "runFile"), cmd("Stop Run", "Shift+F5", "stopRun"), sepr, cmd("Toggle Terminal", "Ctrl+`", "toggleTerminal")] },
       { label: "Chat", submenu: [cmd("New Chat", "CmdOrCtrl+Shift+N", "newChat"), cmd("Conversation History…", "CmdOrCtrl+Shift+H", "history"), cmd("Compact Conversation", undefined, "compact"), cmd("Compare Models…", "CmdOrCtrl+Shift+M", "compare"), sepr, cmd("Undo Last Changes", undefined, "undoTurn"), cmd("Stop", undefined, "stop")] },
@@ -173,6 +179,17 @@ const handlers: Record<string, (...args: any[]) => unknown> = {
   compact: (focus) => void need().compact(String(focus ?? "")),
   addService: (s) =>
     need().addService({ name: String(s.name).trim(), url: String(s.url).trim(), key: String(s.key).trim(), models: (s.models as unknown[]).map(String), context: Math.max(4096, Number(s.context) || 131_072), vision: s.vision === true }),
+  planFirst: (on) => need().setPlanFirst(on === true),
+  offline: (on) => need().setOffline(on === true),
+  changeProject: (patch) => need().changeProject(Object(patch)),
+  activityReport: () => need().activityReport(),
+  checkpoints: () => need().checkpointList(),
+  checkpointDifference: (id) => need().checkpointDifference(String(id)),
+  restoreCheckpoint: (id) => need().restoreCheckpoint(String(id)),
+  gitView: () => need().gitView(),
+  gitVersions: (change) => need().gitVersions(change),
+  gitDo: (action, args) => need().gitDo(String(action), Object(args)),
+  commitMessage: (changes) => need().commitMessage(changes as any[]),
   saveProfile: (key, profile) => need().saveProfile(String(key), Object(profile)),
   usePrompt: (name) => need().usePrompt(String(name)),
   compare: (ids, prompt, canRead) => need().compare((ids as unknown[]).map(String), String(prompt), canRead === true),

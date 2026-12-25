@@ -12,7 +12,7 @@ import { type Backend, probe, type ToolCall } from "./llm.ts";
 import { CodeIndex, fuzzyRank, listFiles } from "./search.ts";
 import { findGgufs, Servers } from "./servers.ts";
 import { fit, glyphs, type Input, Screen, type Style, textWidth } from "./term.ts";
-import { type Approval, clip, resolveInside, runShell } from "./tools.ts";
+import { type Approval, approvalKey, approvalText, clip, resolveInside, runShell } from "./tools.ts";
 
 type Key = Extract<Input, { type: "key" }>;
 type Rect = { x: number; y: number; w: number; h: number };
@@ -312,17 +312,12 @@ export class App {
   }
 
   private approve(req: Approval): Promise<{ ok: boolean; reason?: string }> {
-    if (this.allowed.has(this.approvalKey(req))) return Promise.resolve({ ok: true });
+    if (this.allowed.has(approvalKey(req)) || (req.kind === "browser" && (this.cfg.browserAuto === "all" || (this.cfg.browserAuto === "open" && req.opens)))) return Promise.resolve({ ok: true });
     return new Promise((resolve) => {
       this.approval = { req, resolve, scroll: 0, shownAt: Date.now() };
       this.write("\x07");
       this.paint();
     });
-  }
-
-  /** Edits can be allowed for the whole session, but commands only word for word and browsing only per site. */
-  private approvalKey(r: Approval): string {
-    return r.kind === "edit" ? "edit" : r.kind === "command" ? `command ${r.command}` : r.kind === "browser" ? `browser ${r.origin}` : `mcp ${r.server} ${r.tool}`;
   }
 
   private answer(ok: boolean, reason?: string) {
@@ -738,7 +733,7 @@ export class App {
     else if (Date.now() - a.shownAt < 500 || Date.now() - this.lastKeyAt < 150) return;
     else if (k.text === "y") this.answer(true);
     else if (k.text === "a") {
-      this.allowed.add(this.approvalKey(a.req));
+      this.allowed.add(approvalKey(a.req));
       this.answer(true);
     } else if (k.text === "n") this.answer(false);
     else if (k.text === "r")
@@ -1222,14 +1217,14 @@ export class App {
     const a = this.approval!;
     const q = a.req;
     s.fill(r.x, r.y, r.w, r.h, { bg: C.bg });
-    const heading = q.kind === "edit" ? `Apply this change to ${q.path}?` : q.kind === "command" ? "Run this command?" : q.kind === "browser" ? "Allow this browser action?" : `Allow ${q.tool} from ${q.server}?`;
+    const heading = q.kind === "edit" ? `Apply this change to ${q.path}?` : q.kind === "command" ? "Run this command?" : q.kind === "browser" ? "Allow this browser action?" : q.kind === "plan" ? "Carry out this plan?" : `Allow ${q.tool} from ${q.server}?`;
     s.fill(r.x, r.y, r.w, 1, { bg: C.raised });
     s.put(r.x + 1, r.y, fit(heading, r.w - 2), { fg: C.yellow, bg: C.raised, bold: true });
     const w = r.w - 2;
     const rows =
       q.kind === "edit"
         ? diffRows(diffLines(q.before, q.after), q.path, w)
-        : (q.kind === "command" ? q.command : q.kind === "browser" ? q.action : q.args).split("\n").flatMap((l) => wrap([{ text: l, style: { fg: C.text } }], w));
+        : approvalText(q).split("\n").flatMap((l) => wrap([{ text: l, style: { fg: C.text } }], w));
     const h = r.h - 4;
     a.scroll = Math.max(0, Math.min(a.scroll, rows.length - h));
     rows.slice(a.scroll, a.scroll + h).forEach((row, i) => this.putRow(r.x + 1, r.y + 1 + i, row, C.bg, r.x + r.w - 1));

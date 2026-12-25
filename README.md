@@ -12,6 +12,10 @@ A desktop code editor made for AI models that run on your own computer, through 
 - **Attach files** by dragging them into the chat, pasting an image, or typing `@` and a file name. Images need a model with vision.
 - **Saved conversations.** Every chat is kept in the project's `.locode` folder and can be reopened from **History**. Git ignores that folder. You can also copy chats to a backup folder, such as one Google Drive for desktop keeps in sync, and restore them from there.
 - **Compact.** `/compact` replaces a long conversation with a summary and your own messages, and happens automatically when the context is nearly full.
+- **Checkpoints and Git.** locode saves a copy of the project before each request and command, so you can go back even after a command deleted something. See changes, commit, switch branches, pull and push without leaving the app.
+- **Plan first.** Tick **Plan** and the model shows its steps, which you can edit, before it changes anything.
+- **Automatic checks.** After the model changes files, locode runs your project's check and sends any errors back to it.
+- **For security work.** List the systems you may test, limit what commands can do (macOS), switch everything online off with one button, and export a report of what was done.
 - **Model profiles and comparison.** Give each model its own instructions, temperature, context size and thinking. Send one prompt to up to four models, see the answers and speeds side by side, and keep score of which was best.
 - **Other model services.** Connect any service with an OpenAI-compatible API, such as DeepSeek, GLM or OpenRouter, or a server on your network. The status bar shows when a conversation goes to an online service.
 - **Your own instructions.** Keep several sets of instructions for the model and switch between them with `/prompt`. They are sent with every request.
@@ -68,6 +72,12 @@ Every setting is listed in [src/config.ts](src/config.ts).
 ## Safety
 
 **Allow all** lets the model run any command with your user account's permissions, without asking. File edits are limited to the project folder, but commands are not. Undo covers file edits only, not what a command or MCP server did. The setting is remembered for each project.
+
+The model opens web pages without asking, but asks before it clicks or types. You can change both in the settings. On macOS you can also limit its commands to the project folder, with or without internet. These limits do not exist on Windows yet.
+
+If you list the systems you are authorized to test, locode asks before a command, page or tool names another one, even with **Allow all** on. This is a reminder, not a firewall: it cannot see addresses that a script works out by itself.
+
+Checkpoints leave out files that Git ignores and files over 20 MB.
 
 MCP servers you add yourself start with the app. Servers that come with a project or a plugin stay off until you switch them on, because starting one runs a program on your computer. Tokens and API keys you enter are stored as plain text in the settings file, which only your user account can read. To keep an API key out of that file, enter `${NAME}` and set an environment variable with that name.
 

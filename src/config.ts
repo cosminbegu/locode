@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { ServerConfig } from "./mcp.ts";
 import type { Profile, Score } from "./profiles.ts";
+import type { SandboxMode } from "./sandbox.ts";
 import type { Service } from "./services.ts";
 
 export type Prompt = { name: string; text: string };
@@ -44,6 +45,12 @@ export type Config = {
   profiles: Record<string, Profile>;
   /** How often each model gave the best answer in a comparison. */
   scores: Record<string, Score>;
+  /** What the model may do in the browser without asking: nothing, open pages, or also click and type. */
+  browserAuto: "ask" | "open" | "all";
+  /** Limits for commands the model runs. Works on macOS only. */
+  sandbox: SandboxMode;
+  /** Blocks online models, web pages, MCP servers and everything else that leaves this computer or its network. */
+  offline: boolean;
 };
 
 const defaults: Config = {
@@ -73,6 +80,9 @@ const defaults: Config = {
   services: [],
   profiles: {},
   scores: {},
+  browserAuto: "open",
+  sandbox: "off",
+  offline: false,
 };
 
 export const configPath = process.env.LOCODE_CONFIG ?? join(homedir(), ".config", "locode", "config.json");
