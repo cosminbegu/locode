@@ -1,7 +1,7 @@
 import { explain, resolveKey } from "./services.ts";
 
 /** What a service turned out not to accept, learned from its first error. */
-type Quirks = { noUsage?: boolean; noThinking?: boolean; reasoning?: "always" | "never" };
+type Quirks = { noUsage?: boolean; noThinking?: boolean; reasoning?: "always" | "never"; noTemperature?: boolean };
 export type Backend = { kind: "llama" | "ollama" | "openai"; url: string; model: string; label: string; ctx: number; vision?: boolean; service?: string; key?: string; quirks?: Quirks };
 
 export type ToolCall = { id: string; name: string; args: Record<string, any>; error?: string };
@@ -38,6 +38,7 @@ export type ChatOptions = {
   thinking?: boolean;
   maxTokens?: number;
   numCtx?: number;
+  temperature?: number;
   onText?: (t: string) => void;
   onReasoning?: (t: string) => void;
 };
@@ -139,6 +140,7 @@ function adapt(b: Backend, error: string): boolean {
   const q = (b.quirks ??= {});
   if (/reasoning_content/.test(error) && q.reasoning !== "never") q.reasoning = q.reasoning ? "never" : "always";
   else if (/stream_options|include_usage/.test(error) && !q.noUsage) q.noUsage = true;
+  else if (/temperature/.test(error) && !q.noTemperature) q.noTemperature = true;
   else if (/thinking/i.test(error) && !q.noThinking) q.noThinking = true;
   else return false;
   return true;
@@ -178,6 +180,7 @@ export async function chat(b: Backend, messages: Message[], opts: ChatOptions = 
           messages: wire(),
           tools,
           stream: true,
+          ...(opts.temperature === undefined || b.quirks?.noTemperature ? {} : { temperature: opts.temperature }),
           ...(b.quirks?.noUsage ? {} : { stream_options: { include_usage: true } }),
           // Only these services document this switch, and others reject fields they do not know.
           ...(opts.thinking === false && !b.quirks?.noThinking && /(^|\.)(deepseek\.com|z\.ai|bigmodel\.cn)$/.test(new URL(b.url).hostname) ? { thinking: { type: "disabled" } } : {}),
@@ -191,7 +194,7 @@ export async function chat(b: Backend, messages: Message[], opts: ChatOptions = 
           stream_options: { include_usage: true },
           cache_prompt: true,
           max_tokens: opts.maxTokens ?? 8192,
-          temperature: 0.3,
+          temperature: opts.temperature ?? 0.3,
           ...(opts.thinking === false ? { chat_template_kwargs: { enable_thinking: false } } : {}),
         }
       : {
@@ -201,7 +204,7 @@ export async function chat(b: Backend, messages: Message[], opts: ChatOptions = 
           stream: true,
           ...(opts.thinking === false ? { think: false } : {}),
           // Ollama silently truncates to a small default window unless num_ctx is sent.
-          options: { num_ctx: opts.numCtx ?? 16384, temperature: 0.3, num_predict: opts.maxTokens ?? 8192 },
+          options: { num_ctx: opts.numCtx ?? 16384, temperature: opts.temperature ?? 0.3, num_predict: opts.maxTokens ?? 8192 },
         };
 
   const key = b.kind === "openai" && b.key ? resolveKey(b.key) : "";

@@ -103,6 +103,30 @@ export class Servers {
     }
   }
 
+  /** Starts a model for one comparison, next to whatever else is running. */
+  async startTemporary(model: Gguf, context: number, signal: AbortSignal): Promise<{ backend: Backend; release(): Promise<void> }> {
+    const url = "http://127.0.0.1:8184";
+    if (await healthy(url)) throw new Error("Port 8184 is already used by another model server.");
+    const release = async () => {
+      const child = this.owned.get("compare");
+      if (!child) return;
+      const gone = new Promise((r) => child.once("exit", r));
+      child.kill();
+      // The memory must be free again before the next model loads.
+      await Promise.race([gone, new Promise((r) => setTimeout(r, 15_000).unref())]);
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    };
+    try {
+      await this.launch("compare", ["-m", model.path, "--alias", model.name, "-c", String(context), "-np", "1"], url, 300_000, undefined, signal);
+      const [backend] = await probe(url);
+      if (!backend) throw new Error("The model server started but did not answer.");
+      return { backend, release };
+    } catch (e) {
+      await release();
+      throw e;
+    }
+  }
+
   async startChat(model: Gguf, signal?: AbortSignal): Promise<Backend> {
     const url = "http://127.0.0.1:8183";
     const mine = this.owned.get("chat");

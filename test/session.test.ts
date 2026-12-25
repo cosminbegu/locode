@@ -40,7 +40,7 @@ async function open(root: string, vision: boolean, kind: "llama" | "ollama" = "l
   const events: SessionEvent[] = [];
   const s = new Session(
     root,
-    { chatUrls: [url], fimUrl: nowhere, embedUrl: nowhere, modelDirs: [], contextLimit: 8192, thinking: true, autocomplete: false, startHelpers: false, headlessBrowser: true, maxSteps: 5, autoCompact: true, backupDir: "", mcpServers: {}, disabledMcp: [], disabledPlugins: [], prompts: [], activePrompt: "", services: [], ...extra },
+    { chatUrls: [url], fimUrl: nowhere, embedUrl: nowhere, modelDirs: [], contextLimit: 8192, thinking: true, autocomplete: false, startHelpers: false, headlessBrowser: true, maxSteps: 5, autoCompact: true, backupDir: "", mcpServers: {}, disabledMcp: [], disabledPlugins: [], prompts: [], activePrompt: "", services: [], profiles: {}, scores: {}, ...extra },
     (e) => events.push(e),
   );
   after(() => (s.close(), server.close()));

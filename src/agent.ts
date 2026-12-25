@@ -58,6 +58,9 @@ export class Agent {
   autoCompact: boolean;
   /** Tools beyond the built-in ones, such as those from MCP servers. */
   extraTools: ToolSpec[] = [];
+  /** Limits the model to these built-in tools. */
+  onlyTools: string[] | null = null;
+  temperature?: number;
   private request = "";
   private charsPerToken = 3.3;
   private root: string;
@@ -86,6 +89,7 @@ export class Agent {
   }
 
   private get tools(): ToolSpec[] {
+    if (this.onlyTools) return TOOL_SPECS.filter((t) => this.onlyTools!.includes(t.name));
     return [...TOOL_SPECS, ...this.extraTools];
   }
 
@@ -194,9 +198,10 @@ export class Agent {
     await this.makeRoom(ev, signal);
     const call = () =>
       chat(this.backend, this.messages, {
-        tools: withTools ? this.tools : undefined,
+        tools: withTools && this.tools.length ? this.tools : undefined,
         signal,
         thinking: this.thinking,
+        temperature: this.temperature,
         maxTokens: this.reserve,
         numCtx: this.window,
         onText: ev.onText,

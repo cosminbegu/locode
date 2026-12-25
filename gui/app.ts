@@ -3,9 +3,10 @@ import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import * as monaco from "monaco-editor";
 import { formatDuration } from "../src/format.ts";
+import { createCompare, scoreText } from "./compare.ts";
 import { createSettings } from "./settings.ts";
 import type { TerminalEvent, TerminalId } from "./terminal.ts";
-import type { Attachment, Entry, ModelChoice, SessionEvent, Status } from "../src/session.ts";
+import type { Attachment, Entry, ModelChoice, SessionEvent, SettingsView, Status } from "../src/session.ts";
 
 declare const __VERSION__: string;
 type Bridge = { platform: string; call(name: string, ...args: unknown[]): Promise<{ value?: any; error?: string }>; onEvent(fn: (e: any) => void): void; onCommand(fn: (id: string) => void): void };
@@ -637,6 +638,7 @@ function rank(query: string, list: string[], limit: number): string[] {
 
 const OWN: Record<string, { description: string; run: (rest: string) => unknown }> = {
   compact: { description: "Summarize the conversation to free up context. Add words to say what to keep", run: (rest) => call("compact", rest) },
+  compare: { description: "Send one prompt to several models and see the answers side by side", run: () => comparison.show() },
   history: { description: "Open an earlier conversation", run: () => showHistory() },
   new: { description: "Start a new conversation", run: () => call("newChat") },
   prompt: { description: "Choose which instructions the model follows", run: () => choosePrompt() },
@@ -644,12 +646,13 @@ const OWN: Record<string, { description: string; run: (rest: string) => unknown 
 };
 
 async function choosePrompt() {
-  const { prompts, activePrompt } = await call<{ prompts: { name: string; text: string }[]; activePrompt: string }>("settings");
+  const { prompts, activePrompt: general, profiles, current } = await call<SettingsView>("settings");
+  const activePrompt = profiles[current]?.prompt ?? general;
   const all = [{ name: "", text: "Use the model without extra instructions" }, ...prompts];
   openPalette("Choose instructions for the model", (q) => [
     ...all
       .filter((p) => (p.name || "None").toLowerCase().includes(q.toLowerCase()))
-      .map((p) => ({ label: `${p.name === activePrompt ? "● " : ""}${p.name || "None"}`, detail: p.text.slice(0, 70), run: () => run(call("changeSettings", { activePrompt: p.name })) })),
+      .map((p) => ({ label: `${p.name === activePrompt ? "● " : ""}${p.name || "None"}`, detail: p.text.slice(0, 70), run: () => run(call("usePrompt", p.name)) })),
     { label: "Edit instructions…", run: () => settings.show("promptPick") },
   ]);
 }
@@ -942,11 +945,13 @@ async function chooseModel() {
   if (!root) return toast("Open a folder first.");
   const list = await call<ModelChoice[]>("models");
   if (!list.length) return toast("No models were found. Start Ollama, put a .gguf file in your home folder, or add a model service in Settings.");
-  openPalette("Choose a model", (q) =>
-    list.filter((m) => `${m.label} ${m.detail}`.toLowerCase().includes(q.toLowerCase()))
+  openPalette("Choose a model", (q) => [
+    ...list.filter((m) => `${m.label} ${m.detail}`.toLowerCase().includes(q.toLowerCase()))
       .slice(0, 100)
-      .map((m) => ({ label: `${m.active ? "● " : ""}${m.label}`, detail: m.detail, run: () => run(call("useModel", m.id)) })),
-  );
+      .map((m) => ({ label: `${m.active ? "● " : ""}${m.label}`, detail: [m.detail, scoreText(m.score)].filter(Boolean).join(" · "), run: () => run(call("useModel", m.id)) })),
+    { label: "Compare models…", detail: "One prompt, several answers", run: commands.compare },
+    { label: "Model profiles…", detail: "Settings for each model", run: () => settings.show("profileModel") },
+  ]);
 }
 
 // ---- commands and events ----
@@ -959,7 +964,10 @@ const settings = createSettings({
   chooseModel: () => run(chooseModel()),
 });
 
+const comparison = createCompare({ call, toast, markdown, opened: () => (palette.close(), settings.hide()) });
+
 const commands: Record<string, () => void> = {
+  compare: () => (root ? comparison.show() : toast("Open a folder first.")),
   settings: () => (root ? settings.show() : toast("Open a folder first.")),
   history: () => run(showHistory()),
   compact: () => run(call("compact")),
@@ -1044,6 +1052,7 @@ bridge.onEvent((e: SessionEvent | TerminalEvent | { type: "opened"; root: string
       $<HTMLButtonElement>("newFile").disabled = $<HTMLButtonElement>("newFolder").disabled = false;
       $("review").hidden = true;
       settings.hide();
+      comparison.reset();
       $("folder").textContent = root.split(/[\\/]/).pop()!;
       $("folder").title = `${root} (click to open another folder)`;
       $("open").hidden = true;
@@ -1062,6 +1071,8 @@ bridge.onEvent((e: SessionEvent | TerminalEvent | { type: "opened"; root: string
       files = e.files;
       emptyFolders = e.emptyFolders;
       return drawTree();
+    case "compare":
+      return comparison.update(e.runs, e.active, e.judged);
     case "extensions":
       return settings.update(e.extensions);
     case "disk":

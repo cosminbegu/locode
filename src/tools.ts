@@ -25,6 +25,8 @@ export type ToolContext = {
   browser: Browser;
   approve(a: Approval): Promise<{ ok: boolean; reason?: string }>;
   signal?: AbortSignal;
+  /** Refuses anything that changes files, runs programs or opens pages. */
+  readOnly?: boolean;
   /** Tools from MCP servers and skills. Returns null for a name it does not know. */
   external?(name: string, args: Record<string, any>): Promise<string> | null;
 };
@@ -158,6 +160,7 @@ async function save(ctx: ToolContext, abs: string, rel: string, before: string |
 }
 
 export async function runTool(name: string, args: Record<string, any>, ctx: ToolContext): Promise<string> {
+  if (ctx.readOnly && !["list_files", "read_file", "search_text", "search_code"].includes(name)) throw new ToolError("Only reading is possible here. Answer with what you know.");
   const external = REQUIRED.has(name) ? null : ctx.external?.(name, args);
   if (external) return clip(await external, 20_000);
   const required = REQUIRED.get(name);

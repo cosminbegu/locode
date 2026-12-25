@@ -12,6 +12,7 @@ A desktop code editor made for AI models that run on your own computer, through 
 - **Attach files** by dragging them into the chat, pasting an image, or typing `@` and a file name. Images need a model with vision.
 - **Saved conversations.** Every chat is kept in the project's `.locode` folder and can be reopened from **History**. Git ignores that folder. You can also copy chats to a backup folder, such as one Google Drive for desktop keeps in sync, and restore them from there.
 - **Compact.** `/compact` replaces a long conversation with a summary and your own messages, and happens automatically when the context is nearly full.
+- **Model profiles and comparison.** Give each model its own instructions, temperature, context size and thinking. Send one prompt to up to four models, see the answers and speeds side by side, and keep score of which was best.
 - **Other model services.** Connect any service with an OpenAI-compatible API, such as DeepSeek, GLM or OpenRouter, or a server on your network. The status bar shows when a conversation goes to an online service.
 - **Your own instructions.** Keep several sets of instructions for the model and switch between them with `/prompt`. They are sent with every request.
 - **MCP servers and plugins.** Add MCP servers by command or web address, and use the commands, skills and MCP servers of Claude Code plugins. Plugin hooks and agents are not supported, and neither are MCP servers that need a browser sign-in.

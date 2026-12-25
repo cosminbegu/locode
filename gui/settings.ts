@@ -1,4 +1,5 @@
-import type { Extensions, SettingsView } from "../src/session.ts";
+import { scoreText } from "./compare.ts";
+import type { Extensions, ModelChoice, SettingsView } from "../src/session.ts";
 
 type Tools = { call<T = any>(name: string, ...args: unknown[]): Promise<T>; toast(text: string): void; pick(title: string, options: { label: string; detail?: string; run: () => void }[]): void; opened(): void; chooseModel(): void };
 
@@ -153,14 +154,61 @@ export function createSettings({ call, toast, pick, opened, chooseModel }: Tools
     change({ prompts: view!.prompts.map((p) => (p === now ? next : p)), activePrompt: next.name });
   };
 
+  let known: ModelChoice[] = [];
+  let profileKey = "";
+  const options = (id: string, list: [string, string][], value: string) => {
+    $(id).replaceChildren(
+      ...list.map(([v, text]) => {
+        const o = el("option", "", text) as HTMLOptionElement;
+        o.value = v;
+        return o;
+      }),
+    );
+    $<HTMLSelectElement>(id).value = value;
+  };
+  function drawProfile() {
+    const saved = Object.keys(view!.profiles);
+    const names = new Map(known.map((m) => [m.key, m.key.startsWith("local|") ? m.label : `${m.label} (${m.key.split("|")[0]})`]));
+    // A profile stays reachable while its model is not available.
+    for (const k of [view!.current, ...saved]) if (k && !names.has(k)) names.set(k, k.slice(k.indexOf("|") + 1));
+    if (!names.has(profileKey)) profileKey = view!.current || [...names.keys()][0] || "";
+    options("profileModel", [...names].map(([k, n]) => [k, `${n}${saved.includes(k) ? " ●" : ""}`]), profileKey);
+    const p = view!.profiles[profileKey] ?? {};
+    // Values carry a prefix, so that "none" and "general setting" stay different.
+    options("profilePrompt", [["", "General setting"], ["=", "None"], ...view!.prompts.map((x): [string, string] => [`=${x.name}`, x.name])], p.prompt === undefined ? "" : `=${p.prompt}`);
+    field("profileThink").value = p.thinking === undefined ? "" : p.thinking ? "yes" : "no";
+    field("profileTemperature").value = String(p.temperature ?? "");
+    field("profileContext").value = String(p.context ?? "");
+    const score = known.find((m) => m.key === profileKey)?.score;
+    $("profileScore").textContent = score ? `In your comparisons: ${scoreText(score)}.` : "";
+  }
+  $("profileModel").onchange = () => {
+    profileKey = field("profileModel").value;
+    drawProfile();
+  };
+  for (const id of ["profilePrompt", "profileThink", "profileTemperature", "profileContext"])
+    $(id).onchange = () => {
+      const [prompt, think] = [field("profilePrompt").value, field("profileThink").value];
+      attempt(() =>
+        call("saveProfile", profileKey, {
+          ...(prompt ? { prompt: prompt.slice(1) } : {}),
+          ...(think ? { thinking: think === "yes" } : {}),
+          temperature: field("profileTemperature").value,
+          context: field("profileContext").value,
+        }).then(() => refresh(true)),
+      );
+    };
+
   async function refresh(rejected = false) {
     if ($("settings").hidden) return;
-    const [settings, chats] = await Promise.all([call<SettingsView>("settings"), call<any[]>("conversations")]);
+    const [settings, chats, models] = await Promise.all([call<SettingsView>("settings"), call<any[]>("conversations"), call<ModelChoice[]>("models")]);
+    known = models;
     view = settings;
     for (const f of FIELDS) if (rejected || document.activeElement !== $(f.id)) $<HTMLInputElement>(f.id).value = f.list ? (view[f.key] as string[]).join("\n") : String(view[f.key]);
     $<HTMLInputElement>("setCompact").checked = view.autoCompact;
     $<HTMLInputElement>("setComplete").checked = view.autocomplete;
     if (rejected || !$("promptEdit").contains(document.activeElement)) drawPrompts();
+    drawProfile();
     drawServices();
     drawBackup();
     $("chatFolder").textContent = view.conversationsDir;
@@ -286,6 +334,7 @@ export function createSettings({ call, toast, pick, opened, chooseModel }: Tools
 
   function show(at = "closeSettings") {
     opened();
+    profileKey = "";
     $("settings").hidden = false;
     drawExtensions();
     attempt(() => refresh().then(() => $(at).scrollIntoView({ block: "center" })));

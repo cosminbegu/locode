@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { totalmem } from "node:os";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { Agent } from "./agent.ts";
 import { Browser } from "./browser.ts";
+import { compare, type CompareRun, type Contestant } from "./compare.ts";
 import { decodeText } from "./buffer.ts";
 import { cleanCompletion, type CompletionInput, planCompletion } from "./complete.ts";
 import { cacheDir, type Config, saveConfig } from "./config.ts";
@@ -11,6 +13,7 @@ import { McpHub, parseServers, type ServerConfig, type ServerEntry, type ServerI
 import { type Command, expandCommand, findPlugins, installPlugin, loadPlugins, type Plugin, projectCommands, readSkill, removePlugin } from "./plugins.ts";
 import { type Backend, type FimTarget, infill, type Message, probe, type ToolCall } from "./llm.ts";
 import { CodeIndex, listEmptyFolders, listFiles } from "./search.ts";
+import { checkProfile, keyOf, type Profile, profileKey, type Score } from "./profiles.ts";
 import { connect, isPrivate, serviceBackends } from "./services.ts";
 import { findGgufs, Servers } from "./servers.ts";
 import { type ConversationInfo, Conversations, googleDriveFolders, repair } from "./store.ts";
@@ -44,7 +47,7 @@ export type Status = {
   prompt: string;
 };
 export type Extensions = { commands: { name: string; description: string }[]; servers: ServerInfo[]; plugins: { name: string; description: string; version: string; enabled: boolean; summary: string; problem: string }[] };
-export type SettingsView = Pick<Config, "contextLimit" | "maxSteps" | "autoCompact" | "autocomplete" | "backupDir" | "chatUrls" | "modelDirs" | "prompts" | "activePrompt"> & { googleDrive: string[]; conversationsDir: string; services: { name: string; url: string; models: string[]; hasKey: boolean }[] };
+export type SettingsView = Pick<Config, "contextLimit" | "maxSteps" | "autoCompact" | "autocomplete" | "backupDir" | "chatUrls" | "modelDirs" | "prompts" | "activePrompt"> & { googleDrive: string[]; conversationsDir: string; services: { name: string; url: string; models: string[]; hasKey: boolean }[]; profiles: Record<string, Profile>; current: string };
 export type SessionEvent =
   | { type: "entry"; entry: Entry }
   | { type: "entries"; entries: Entry[] }
@@ -52,10 +55,11 @@ export type SessionEvent =
   | { type: "files"; files: string[]; emptyFolders: string[] }
   | { type: "written"; path: string; text: string | null }
   | { type: "disk" }
+  | { type: "compare"; runs: CompareRun[]; active: boolean; judged: string }
   | { type: "extensions"; extensions: Extensions }
   | { type: "approval"; id: number; request: Approval }
   | { type: "approvalDone" };
-export type ModelChoice = { id: string; label: string; detail: string; active: boolean };
+export type ModelChoice = { id: string; label: string; detail: string; active: boolean; key: string; online: boolean; /** Size of a model that must be loaded first. */ gb: number; score?: Score };
 export type OpenEditor = { path: string; line: number; lineText: string } | null;
 
 const newConversation = () => ({ id: randomUUID() as string, title: "", created: Date.now(), updated: Date.now() });
@@ -164,7 +168,7 @@ export class Session {
           running: !this.running ? "" : this.approval ? "approval" : this.thinkingText ? "thinking" : "working",
           thinkingText: this.thinkingText,
           workedMs: this.worked(),
-          thinking: this.cfg.thinking,
+          thinking: this.profile().thinking ?? this.cfg.thinking,
           allowAll: this.allowAll,
           autocomplete: !!this.fim,
           semantic: !!this.index.target,
@@ -182,8 +186,35 @@ export class Session {
     }, 50);
   }
 
-  private prompt() {
-    return this.cfg.prompts.find((p) => p.name === this.cfg.activePrompt);
+  private profile(b = this.agent?.backend): Profile {
+    return (b && this.cfg.profiles[keyOf(b)]) || {};
+  }
+
+  private prompt(profile = this.profile()) {
+    return this.cfg.prompts.find((p) => p.name === (profile.prompt ?? this.cfg.activePrompt));
+  }
+
+  /** Applies the general settings and then what is set for this model. */
+  private configure(agent: Agent) {
+    const p = this.profile(agent.backend);
+    Object.assign(agent, { contextLimit: p.context ?? this.cfg.contextLimit, maxSteps: this.cfg.maxSteps, autoCompact: this.cfg.autoCompact, thinking: p.thinking ?? this.cfg.thinking, temperature: p.temperature });
+  }
+
+  saveProfile(key: string, patch: Record<string, unknown>) {
+    if (!/^[^|]{1,40}\|.{1,300}$/.test(key)) throw new Error("Choose a model first.");
+    const next = checkProfile(patch);
+    const { [key]: _, ...others } = this.cfg.profiles;
+    this.cfg.profiles = Object.keys(next).length ? { ...others, [key]: next } : others;
+    saveConfig({ profiles: this.cfg.profiles });
+    if (this.agent) this.configure(this.agent);
+    this.status();
+  }
+
+  /** Changes the instructions where they are set: for this model if it has its own, otherwise for all. */
+  async usePrompt(name: string) {
+    const p = this.profile();
+    if (this.agent && p.prompt !== undefined) return this.saveProfile(keyOf(this.agent.backend), { ...p, prompt: name });
+    await this.changeSettings({ activePrompt: name });
   }
 
   private begin(): AbortController {
@@ -345,7 +376,7 @@ export class Session {
   settings(): SettingsView {
     const { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt } = this.cfg;
     return { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, googleDrive: googleDriveFolders(), conversationsDir: join(this.root, ".locode", "conversations"), // The keys stay out of the window.
-      services: this.cfg.services.map((s) => ({ name: s.name, url: s.url, models: s.models.map((m) => m.id), hasKey: !!s.key })) };
+      services: this.cfg.services.map((s) => ({ name: s.name, url: s.url, models: s.models.map((m) => m.id), hasKey: !!s.key })), profiles: this.cfg.profiles, current: this.agent ? keyOf(this.agent.backend) : "" };
   }
 
   async changeSettings(patch: Record<string, unknown>) {
@@ -372,6 +403,19 @@ export class Session {
       if (new Set(next.prompts.map((p) => p.name)).size < next.prompts.length) throw new Error("There are already instructions with this name.");
       if (next.prompts.some((p) => p.text.length > 12_000)) throw new Error("Keep instructions under 12,000 characters, because they take up context in every request.");
     }
+    if (next.prompts) {
+      // Profiles follow renamed instructions, and let go of deleted ones.
+      const [old, now] = [this.cfg.prompts, next.prompts];
+      const renamed = (name: string) => (now.some((p) => p.name === name) ? name : old.length === now.length ? now[old.findIndex((p) => p.name === name)]?.name : undefined);
+      next.profiles = Object.fromEntries(
+        Object.entries(this.cfg.profiles)
+          .map(([k, { prompt, ...rest }]): [string, Profile] => {
+            const name = prompt && renamed(prompt);
+            return [k, prompt === "" ? { ...rest, prompt } : name ? { ...rest, prompt: name } : rest];
+          })
+          .filter(([, p]) => Object.keys(p).length),
+      );
+    }
     if ("activePrompt" in patch) next.activePrompt = String(patch.activePrompt);
     if ("backupDir" in patch) {
       next.backupDir = String(patch.backupDir);
@@ -379,7 +423,7 @@ export class Session {
     }
     saveConfig(next);
     Object.assign(this.cfg, next);
-    if (this.agent) Object.assign(this.agent, { contextLimit: this.cfg.contextLimit, maxSteps: this.cfg.maxSteps, autoCompact: this.cfg.autoCompact });
+    if (this.agent) this.configure(this.agent);
     if ("autocomplete" in next) this.fim = next.autocomplete ? await this.servers.helper("autocomplete") : null;
     if ("backupDir" in next) {
       this.backupState = "";
@@ -547,6 +591,7 @@ export class Session {
     else this.agent = new Agent(this.root, b, this.cfg);
     if (this.restored) this.agent.messages.push(...this.restored);
     this.restored = null;
+    this.configure(this.agent);
     this.status();
   }
 
@@ -713,6 +758,27 @@ export class Session {
     return (names[c.name] ?? c.name).trim();
   }
 
+  /** Reads the files mentioned with @. */
+  private mentions(input: string, problem: (text: string) => void): string[] {
+    const parts: string[] = [];
+    for (const m of input.matchAll(/(?:^|\s)@([^\s:]+)(?::(\d+)(?:-(\d+))?)?/g)) {
+      try {
+        const text = this.current(resolveInside(this.root, m[1]));
+        if (text === null) {
+          problem(`@${m[1]} was not found, so it was not attached.`);
+          continue;
+        }
+        const lines = text.split("\n");
+        const from = m[2] ? Number(m[2]) : 1;
+        const to = m[3] ? Number(m[3]) : m[2] ? from : lines.length;
+        parts.push(`${m[1]}:\n${clip(lines.slice(from - 1, to).map((l, i) => `${from + i}\t${l}`).join("\n"), 20_000)}`);
+      } catch (e) {
+        problem(`@${m[1]}: ${(e as Error).message}`);
+      }
+    }
+    return parts;
+  }
+
   private async expand(input: string, editor: OpenEditor, attachments: Attachment[]): Promise<string> {
     const parts: string[] = [];
     const texts = attachments.filter((a) => a.text !== undefined);
@@ -722,21 +788,7 @@ export class Session {
       if (a.text!.length > room) this.add("notice", `${a.name} is too long for this model, so its middle part was left out.`);
       parts.push(`Attached file ${a.name}:\n${clip(a.text!, room)}`);
     }
-    for (const m of input.matchAll(/(?:^|\s)@([^\s:]+)(?::(\d+)(?:-(\d+))?)?/g)) {
-      try {
-        const text = this.current(resolveInside(this.root, m[1]));
-        if (text === null) {
-          this.add("notice", `@${m[1]} was not found, so it was not attached.`);
-          continue;
-        }
-        const lines = text.split("\n");
-        const from = m[2] ? Number(m[2]) : 1;
-        const to = m[3] ? Number(m[3]) : m[2] ? from : lines.length;
-        parts.push(`${m[1]}:\n${clip(lines.slice(from - 1, to).map((l, i) => `${from + i}\t${l}`).join("\n"), 20_000)}`);
-      } catch (e) {
-        this.add("notice", `@${m[1]}: ${(e as Error).message}`);
-      }
-    }
+    parts.push(...this.mentions(input, (t) => this.add("notice", t)));
     if (editor) parts.push(`The user has ${editor.path} open, with the cursor on line ${editor.line}: ${editor.lineText.trim().slice(0, 200)}`);
     if (input.split(/\s+/).length > 3) {
       const hits = await this.index.search(input, 5).catch(() => []);
@@ -919,22 +971,104 @@ export class Session {
   }
 
   setThinking(on: boolean) {
+    if (this.agent) return this.saveProfile(keyOf(this.agent.backend), { ...this.profile(), thinking: on });
     this.cfg.thinking = on;
-    if (this.agent) this.agent.thinking = on;
     this.status();
   }
 
   async models(): Promise<ModelChoice[]> {
     const live = await this.servers.backends();
     const now = this.agent?.backend;
-    const same = (b: Backend) => b.url === now?.url && b.model === now.model;
+    const about = (b: Backend) => ({ label: b.label, key: keyOf(b), score: this.cfg.scores[keyOf(b)], active: b.url === now?.url && b.model === now.model, gb: 0 });
     return [
-      ...live.map((b) => ({ id: `live:${b.url}|${b.model}`, label: b.label, detail: `Running in ${b.kind === "ollama" ? "Ollama" : "llama.cpp"}`, active: same(b) })),
-      ...serviceBackends(this.cfg.services).map((b) => ({ id: `api:${b.service}|${b.model}`, label: b.label, detail: `${b.service}, ${isPrivate(b.url) ? "your network" : "online"}`, active: same(b) })),
+      ...live.map((b) => ({ ...about(b), id: `live:${b.url}|${b.model}`, detail: `Running in ${b.kind === "ollama" ? "Ollama" : "llama.cpp"}`, online: false })),
+      ...serviceBackends(this.cfg.services).map((b) => ({ ...about(b), id: `api:${b.service}|${b.model}`, detail: `${b.service}, ${isPrivate(b.url) ? "your network" : "online"}`, online: !isPrivate(b.url) })),
       ...findGgufs(this.cfg.modelDirs)
         .filter((g) => !live.some((b) => b.label === g.name || b.label === basename(g.path, ".gguf")))
-        .map((g) => ({ id: `file:${g.path}`, label: g.name, detail: `Start it, needs about ${Math.ceil(g.gb * 1.1)} GB of memory`, active: false })),
+        .map((g) => ({ id: `file:${g.path}`, label: g.name, detail: `Start it, needs about ${Math.ceil(g.gb * 1.1)} GB of memory`, active: false, online: false, key: profileKey(g.name), score: this.cfg.scores[profileKey(g.name)], gb: g.gb })),
     ];
+  }
+
+  // ---- comparing ----
+
+  private runs: CompareRun[] = [];
+  private judged = "";
+  private compareTimer: NodeJS.Timeout | null = null;
+
+  private showRuns() {
+    this.compareTimer ??= setTimeout(() => {
+      this.compareTimer = null;
+      this.emit({ type: "compare", runs: this.runs, active: !!this.running, judged: this.judged });
+    }, 60);
+  }
+
+  /** Models that will not fit beside each other: an estimate, since other programs need memory too. */
+  async memoryNeeded(ids: string[]): Promise<{ need: number; total: number }> {
+    const files = findGgufs(this.cfg.modelDirs);
+    const running = (await this.servers.backends()).reduce((sum, b) => sum + (files.find((g) => profileKey(g.name) === keyOf(b))?.gb ?? 0), 0);
+    const largest = Math.max(0, ...files.filter((g) => ids.includes(`file:${g.path}`)).map((g) => g.gb));
+    return { need: largest ? Math.ceil((running + largest) * 1.1 + 4) : 0, total: Math.round(totalmem() / 2 ** 30) };
+  }
+
+  async compare(ids: string[], prompt: string, canRead: boolean) {
+    if (this.running) throw new Error("Wait until the model has finished, or press Stop.");
+    if (!prompt.trim()) throw new Error("Write a prompt first.");
+    if (ids.length < 2 || ids.length > 4) throw new Error("Choose two to four models.");
+    const ctl = this.begin();
+    try {
+      const choices = await this.models();
+      const live = await this.servers.backends();
+      const files = findGgufs(this.cfg.modelDirs);
+      const problems: string[] = [];
+      const attached = this.mentions(prompt, (t) => problems.push(t));
+      if (problems.length) throw new Error(problems.join(" "));
+      const contestants = ids.map((id): Contestant => {
+        const m = choices.find((x) => x.id === id);
+        if (!m) throw new Error("One of the chosen models is no longer available.");
+        const profile = this.cfg.profiles[m.key] ?? {};
+        const own = this.prompt(profile);
+        const context = profile.context ?? Math.min(this.cfg.contextLimit, 32768);
+        const backend = this.serviceModel(id) ?? live.find((b) => `live:${b.url}|${b.model}` === id);
+        const file = files.find((g) => `file:${g.path}` === id);
+        return {
+          online: m.online,
+          run: { id, key: m.key, label: m.label, detail: file ? "Loaded for this comparison" : m.detail, instructions: own?.name ?? "", state: "waiting", text: "", activity: "", lookups: 0, loadMs: 0, firstMs: 0, totalMs: 0, speed: 0, error: "" },
+          ready: async (signal) => (backend ? { backend, release: async () => {} } : this.servers.startTemporary(file!, context, signal)),
+          configure: (agent) => {
+            this.configure(agent);
+            agent.contextLimit = context;
+            agent.maxSteps = 15;
+            agent.setInstructions([own?.text.trim() && `Instructions from the user, which apply to everything you do here:\n${own.text.trim()}`, canRead ? "You can read this project but not change it. Show any code you suggest in your answer." : "You have no tools here. Answer directly, and show any code you suggest in your answer."].filter(Boolean).join("\n\n"));
+          },
+        };
+      });
+      this.runs = contestants.map((c) => c.run);
+      this.judged = "";
+      this.status();
+      this.showRuns();
+      const ctx = { root: this.root, files: { read: (p: string) => this.current(p), write: () => {} }, index: this.index, browser: this.browser, approve: async () => ({ ok: false }), signal: ctl.signal, readOnly: true };
+      await compare(contestants, attached.length ? `${prompt}\n\n<context>\n${attached.join("\n\n")}\n</context>` : prompt, this.root, ctx, canRead, ctl.signal, () => this.showRuns());
+    } finally {
+      this.running = null;
+      this.status();
+      this.showRuns();
+    }
+  }
+
+  /** Counts one comparison for every model that answered, and a win for the chosen one. */
+  judge(id: string) {
+    const done = this.runs.filter((r) => r.state === "done");
+    const best = done.find((r) => r.id === id);
+    if (this.running || this.judged || !best) return;
+    const scores = { ...this.cfg.scores };
+    for (const r of done) {
+      const s = scores[r.key] ?? { best: 0, runs: 0 };
+      scores[r.key] = { best: s.best + (r === best ? 1 : 0), runs: s.runs + 1 };
+    }
+    saveConfig({ scores });
+    this.cfg.scores = scores;
+    this.judged = id;
+    this.showRuns();
   }
 
   private async task(title: string, work: (entry: Entry, signal: AbortSignal) => Promise<void>) {

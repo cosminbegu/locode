@@ -94,7 +94,7 @@
       </section>
     </main>
     <footer id="status"><button id="terminalButton">Terminal</button><span id="where"></span><span id="info"></span><span id="online" title="Your messages and the files the model reads are sent to this service"></span><button id="context" title="Summarize the conversation to free up context"></button><span id="release"></span></footer>
-    <section id="settings" aria-label="Settings" hidden>
+    <section id="settings" class="sheet" aria-label="Settings" hidden>
       <div class="page">
         <header><h1>Settings</h1><button id="closeSettings">Done</button></header>
         <h2>Conversations</h2>
@@ -130,6 +130,16 @@
           <label>Instructions <textarea id="promptText" rows="8"></textarea></label>
           <p class="hint">These guide the model but do not change what it was trained to do. How freely it answers depends on the model you load.</p>
         </div>
+        <h2>Model profiles</h2>
+        <p>Give one model its own settings. They apply whenever you use that model, in every project. Empty fields follow the general settings.</p>
+        <div class="grid">
+          <label for="profileModel">Model</label><select id="profileModel"></select>
+          <label for="profilePrompt">Instructions</label><select id="profilePrompt"></select>
+          <label for="profileThink">Think before answering</label><select id="profileThink"><option value="">General setting</option><option value="yes">Yes</option><option value="no">No</option></select>
+          <label for="profileTemperature">Temperature, 0 to 2. Lower is more predictable</label><input id="profileTemperature" type="number" min="0" max="2" step="0.1" placeholder="Default" />
+          <label for="profileContext">Context limit in tokens</label><input id="profileContext" type="number" min="4096" step="1024" placeholder="General setting" />
+        </div>
+        <p id="profileScore" class="hint"></p>
         <h2>MCP servers</h2>
         <p>MCP servers give the model extra tools, such as access to a database or another app. A server you add runs with your account's permissions, so only add ones you trust.</p>
         <div id="serverList" class="list"></div>
@@ -157,6 +167,21 @@
           <label for="setModels">Folders with .gguf models, one per line</label><textarea id="setModels" rows="2" spellcheck="false"></textarea>
         </div>
       </div>
+    </section>
+    <section id="compare" class="sheet" aria-label="Compare models" hidden>
+      <div class="page">
+        <header><h1>Compare models</h1><button id="closeCompare">Done</button></header>
+        <p>Send the same prompt to two to four models and see the answers side by side. Each model uses its own settings. Nothing is added to your chat, and your files are not changed.</p>
+        <textarea id="comparePrompt" rows="4" aria-label="Prompt" placeholder="A task you know well works best. @ adds a file"></textarea>
+        <div id="compareModels" class="list"></div>
+        <p id="compareMemory" class="warning" hidden></p>
+        <div class="actions">
+          <button id="compareStart" class="primary">Compare</button>
+          <label class="check"><input id="compareRead" type="checkbox" checked /> Let the models read this project</label>
+        </div>
+        <p class="hint">Local models take turns, so that their speeds can be compared. A model that is not running is loaded for its turn and unloaded afterwards.</p>
+      </div>
+      <div id="compareResults" aria-live="off"></div>
     </section>
     <dialog id="palette"><input id="query" /><div id="results"></div></dialog>
     <div id="toast" role="status" hidden></div>
