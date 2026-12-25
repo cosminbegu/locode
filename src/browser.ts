@@ -1,0 +1,218 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { cacheDir } from "./config.ts";
+
+const CHROMES = [
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "/Applications/Chromium.app/Contents/MacOS/Chromium",
+  "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+  ...[process.env.PROGRAMFILES, process.env["PROGRAMFILES(X86)"], process.env.LOCALAPPDATA]
+    .filter((d) => d !== undefined)
+    .flatMap((d) => [join(d, "Google/Chrome/Application/chrome.exe"), join(d, "Microsoft/Edge/Application/msedge.exe")]),
+  "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+  "/usr/bin/google-chrome",
+  "/usr/bin/chromium",
+];
+
+const SNAPSHOT = `(() => {
+  const visible = (e) => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none"; };
+  document.querySelectorAll("[data-locode-id]").forEach((e) => e.removeAttribute("data-locode-id"));
+  const els = [...document.querySelectorAll("a[href],button,input,textarea,select,[role=button],[role=link],[role=checkbox],[role=tab],[contenteditable=true],[onclick]")].filter((e) => visible(e) && e.type !== "hidden").slice(0, 120);
+  const items = els.map((e, i) => {
+    e.setAttribute("data-locode-id", String(i + 1));
+    const label = (e.getAttribute("aria-label") || e.labels?.[0]?.innerText || e.innerText || e.placeholder || e.name || e.title || "").trim().replace(/\\s+/g, " ").slice(0, 80);
+    const kind = e.tagName.toLowerCase() + (e.type && e.tagName === "INPUT" ? ":" + e.type : "");
+    const value = e.type === "password" ? "" : e.type === "checkbox" || e.type === "radio" ? (e.checked ? " (checked)" : "") : ("value" in e && e.value && e.tagName !== "BUTTON" ? " = " + JSON.stringify(String(e.value).slice(0, 60)) : "");
+    return "[" + (i + 1) + "] " + kind + " " + JSON.stringify(label) + value;
+  });
+  return { title: document.title, url: location.href, text: (document.body?.innerText || "").replace(/\\n{3,}/g, "\\n\\n").slice(0, 6000), items };
+})()`;
+
+export class Browser {
+  headless: boolean;
+  private proc: ChildProcess | null = null;
+  private ws: WebSocket | null = null;
+  private seq = 0;
+  private pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+  private listeners = new Set<(method: string) => void>();
+  private console: string[] = [];
+
+  constructor(headless: boolean) {
+    this.headless = headless;
+  }
+
+  private async start() {
+    if (this.ws?.readyState === WebSocket.OPEN) return;
+    this.close();
+    const bin = CHROMES.find((c) => existsSync(c));
+    if (!bin) throw new Error("No Chrome or Chromium installation was found.");
+    // A separate profile keeps the agent away from the user's own logins and cookies.
+    const profile = join(cacheDir(), `chrome-${process.pid}`);
+    mkdirSync(profile, { recursive: true, mode: 0o700 });
+    const portFile = join(profile, "DevToolsActivePort");
+    rmSync(portFile, { force: true });
+    const args = [`--user-data-dir=${profile}`, "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--disable-sync"];
+    if (this.headless) args.push("--headless=new");
+    this.proc = spawn(bin, [...args, "about:blank"], { stdio: "ignore" });
+    this.proc.on("error", () => {});
+
+    let port = "";
+    for (let i = 0; i < 100 && !port; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      if (existsSync(portFile)) port = readFileSync(portFile, "utf8").split("\n")[0];
+    }
+    if (!port) throw new Error("Chrome did not start in time.");
+    let page: any;
+    for (let i = 0; i < 30 && !page; i++) {
+      const tabs = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()) as any[];
+      page = tabs.find((t) => t.type === "page");
+      if (!page) await new Promise((r) => setTimeout(r, 100));
+    }
+    if (!page) throw new Error("Chrome opened without a page.");
+
+    const ws = new WebSocket(page.webSocketDebuggerUrl);
+    await new Promise<void>((resolve, reject) => {
+      ws.onopen = () => resolve();
+      ws.onerror = () => reject(new Error("Could not connect to Chrome."));
+    });
+    this.ws = ws;
+    ws.onmessage = (m) => this.receive(JSON.parse(String(m.data)));
+    ws.onclose = () => {
+      for (const p of this.pending.values()) p.reject(new Error("The browser was closed."));
+      this.pending.clear();
+      if (this.ws === ws) this.ws = null;
+    };
+    await Promise.all([this.send("Page.enable"), this.send("Runtime.enable"), this.send("Log.enable")]);
+  }
+
+  private receive(m: any) {
+    if (m.id) {
+      const p = this.pending.get(m.id);
+      this.pending.delete(m.id);
+      m.error ? p?.reject(new Error(m.error.message)) : p?.resolve(m.result);
+      return;
+    }
+    if (m.method === "Runtime.exceptionThrown") {
+      const d = m.params.exceptionDetails;
+      this.console.push(`error: ${d.exception?.description ?? d.text}`.slice(0, 400));
+    } else if (m.method === "Runtime.consoleAPICalled")
+      this.console.push(`${m.params.type}: ${m.params.args.map((a: any) => a.value ?? a.description ?? a.type).join(" ")}`.slice(0, 400));
+    else if (m.method === "Log.entryAdded") this.console.push(`${m.params.entry.level}: ${m.params.entry.text} ${m.params.entry.url ?? ""}`.slice(0, 400));
+    else if (m.method === "Page.javascriptDialogOpening") this.send("Page.handleJavaScriptDialog", { accept: false }).catch(() => {});
+    this.console = this.console.slice(-20);
+    for (const l of this.listeners) l(m.method);
+  }
+
+  private send(method: string, params: object = {}): Promise<any> {
+    const ws = this.ws;
+    if (ws?.readyState !== WebSocket.OPEN) return Promise.reject(new Error("The browser is not open. Use browser_open first."));
+    const id = ++this.seq;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`The browser did not respond to ${method}.`));
+      }, 30_000);
+      this.pending.set(id, {
+        resolve: (v) => (clearTimeout(timer), resolve(v)),
+        reject: (e) => (clearTimeout(timer), reject(e)),
+      });
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  private waitLoad(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        this.listeners.delete(listen);
+        resolve();
+      };
+      const listen = (m: string) => m === "Page.loadEventFired" && done();
+      const timer = setTimeout(done, ms);
+      this.listeners.add(listen);
+    });
+  }
+
+  private async evaluate(expression: string): Promise<any> {
+    const r = await this.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
+    return r.result.value;
+  }
+
+  async open(url: string): Promise<string> {
+    await this.start();
+    this.console = [];
+    const loaded = this.waitLoad(15_000);
+    const nav = await this.send("Page.navigate", { url });
+    if (nav.errorText) throw new Error(`Could not open ${url}: ${nav.errorText}`);
+    await loaded;
+    await new Promise((r) => setTimeout(r, 300));
+    return this.read();
+  }
+
+  async read(): Promise<string> {
+    const s = await this.evaluate(SNAPSHOT);
+    const log = this.console.length ? `\n\nConsole:\n${this.console.join("\n")}` : "";
+    return `${s.title}\n${s.url}\n\nElements:\n${s.items.join("\n") || "(none)"}\n\nPage text:\n${s.text}${log}`;
+  }
+
+  async currentUrl(): Promise<string> {
+    return this.evaluate("location.href");
+  }
+
+  async click(id: number): Promise<string> {
+    const at = await this.evaluate(`(() => {
+      const e = document.querySelector('[data-locode-id="${Number(id)}"]');
+      if (!e) return null;
+      e.scrollIntoView({ block: "center", behavior: "instant" });
+      const r = e.getBoundingClientRect();
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    })()`);
+    if (!at) throw new Error(`There is no element [${id}]. Call browser_read for current element numbers.`);
+    for (const type of ["mousePressed", "mouseReleased"])
+      await this.send("Input.dispatchMouseEvent", { type, ...at, button: "left", clickCount: 1 });
+    await this.settle();
+    return this.read();
+  }
+
+  async type(id: number, text: string, submit: boolean): Promise<string> {
+    const found = await this.evaluate(`(() => {
+      const e = document.querySelector('[data-locode-id="${Number(id)}"]');
+      if (!e) return false;
+      e.focus();
+      if (e.select) e.select(); else getSelection().selectAllChildren(e);
+      return true;
+    })()`);
+    if (!found) throw new Error(`There is no element [${id}]. Call browser_read for current element numbers.`);
+    await this.send("Input.insertText", { text });
+    if (submit) {
+      const key = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" };
+      await this.send("Input.dispatchKeyEvent", { type: "keyDown", ...key });
+      await this.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
+    }
+    await this.settle();
+    return this.read();
+  }
+
+  private async settle() {
+    await new Promise((r) => setTimeout(r, 400));
+    for (let i = 0; i < 50; i++) {
+      const state = await this.evaluate("document.readyState").catch(() => "loading");
+      if (state === "complete") return;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+
+  close() {
+    this.ws?.close();
+    this.ws = null;
+    if (this.proc) {
+      const proc = this.proc;
+      this.proc = null;
+      const profile = join(cacheDir(), `chrome-${process.pid}`);
+      proc.once("exit", () => rmSync(profile, { recursive: true, force: true, maxRetries: 3 }));
+      proc.kill();
+    }
+  }
+}

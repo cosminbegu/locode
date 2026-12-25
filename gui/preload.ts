@@ -1,0 +1,13 @@
+import { contextBridge, ipcRenderer } from "electron";
+
+const CALLS = ["chooseFolder", "read", "write", "create", "unsaved", "unsavedCount", "complete", "send", "stop", "decide", "newChat", "undoTurn", "thinking", "allowAll", "terminalStart", "terminalWrite", "terminalResize", "terminalStop", "runFile", "runScript", "conversations", "openConversation", "deleteConversation", "compact", "settings", "changeSettings", "chooseBackup", "restoreBackup", "addServer", "removeServer", "switchServer", "restartServer", "findPlugins", "installPlugin", "removePlugin", "switchPlugin", "choosePluginFolder", "models", "useModel", "setup"];
+
+contextBridge.exposeInMainWorld("locode", {
+  platform: process.platform,
+  call: async (name: string, ...args: unknown[]) => {
+    if (!CALLS.includes(name)) throw new Error(`Unknown call ${name}`);
+    return ipcRenderer.invoke(name, ...args);
+  },
+  onEvent: (fn: (e: unknown) => void) => void ipcRenderer.on("event", (_, e) => fn(e)),
+  onCommand: (fn: (id: string) => void) => void ipcRenderer.on("command", (_, id) => fn(id)),
+});

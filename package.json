@@ -1,0 +1,74 @@
+{
+  "name": "locode",
+  "version": "0.3.0",
+  "description": "Coding app for local models (llama.cpp and Ollama)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cosminbegu/locode.git"
+  },
+  "private": true,
+  "type": "module",
+  "bin": {
+    "locode": "bin/locode"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node build.mjs && electron .",
+    "tui": "node src/main.ts",
+    "build": "node build.mjs",
+    "check": "tsc --noEmit -p .",
+    "test": "node --test --test-timeout=30000 test/*.test.ts",
+    "dist:mac": "node build.mjs && electron-builder --mac",
+    "dist:win": "node build.mjs && electron-builder --win --x64"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "@types/node": "^26.6.12",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
+    "monaco-editor": "^0.58.0",
+    "typescript": "^7.1.2"
+  },
+  "main": "dist/main.mjs",
+  "build": {
+    "appId": "local.locode.app",
+    "productName": "locode",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "package.json",
+      "!node_modules/node-pty/{src,deps,third_party,scripts,typings}/**",
+      "!**/*.pdb"
+    ],
+    "asarUnpack": [
+      "node_modules/node-pty/**"
+    ],
+    "npmRebuild": false,
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "category": "public.app-category.developer-tools"
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
+  },
+  "dependencies": {
+    "node-pty": "^1.1.0"
+  }
+}

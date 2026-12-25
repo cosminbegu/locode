@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; worker-src 'self'; connect-src 'self'" />
+    <title>locode</title>
+    <link rel="stylesheet" href="app.css" />
+  </head>
+  <body>
+    <main>
+      <nav id="tree" aria-label="Files">
+        <header>
+          <button id="folder" title="Open another folder"></button>
+          <button id="newFile" class="tool-button" title="New file" aria-label="New file" disabled>
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8.5 1.5h-5v13h4M8.5 1.5l4 4v2M8.5 1.5v4h4M12 9.5v5M9.5 12h5" /></svg>
+          </button>
+          <button id="newFolder" class="tool-button" title="New folder" aria-label="New folder" disabled>
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M7.5 13.5h-6v-11h4l2 2h7v3.5M12 9.5v5M9.5 12h5" /></svg>
+          </button>
+        </header>
+        <div id="files" role="tree"></div>
+      </nav>
+      <div class="split" data-for="tree"></div>
+      <section id="center">
+        <div id="top">
+          <div id="tabs" role="tablist"></div>
+          <button id="run" title="Run this file (F5)" hidden>▶ Run</button>
+        </div>
+        <div id="work">
+        <div id="editor"></div>
+        <div id="welcome">
+          <h1>locode</h1>
+          <span id="version"></span>
+          <button id="open" class="primary">Open folder</button>
+          <dl id="shortcuts"></dl>
+        </div>
+        <div id="review" hidden>
+          <header><strong id="reviewTitle"></strong></header>
+          <div id="diff"></div>
+          <pre id="reviewText"></pre>
+          <footer>
+            <button id="yes" class="primary">Allow</button>
+            <button id="always"></button>
+            <button id="no">Reject</button>
+            <input id="reason" placeholder="Tell the model what to do instead (optional)" aria-label="Reason for rejecting" />
+          </footer>
+        </div>
+        </div>
+        <div id="terminalSplit" class="split across" hidden></div>
+        <section id="terminal" aria-label="Terminal" hidden>
+          <header>
+            <button id="showShell">Terminal</button>
+            <button id="showRun" hidden>Run</button>
+            <span></span>
+            <button id="stopRun" hidden>Stop</button>
+            <button id="closeTerminal" class="tool-button" title="Hide terminal" aria-label="Hide terminal">×</button>
+          </header>
+          <div id="shellScreen" class="screen"></div>
+          <div id="runScreen" class="screen" hidden></div>
+        </section>
+      </section>
+      <div class="split" data-for="chat"></div>
+      <section id="chat" aria-label="Chat">
+        <header>
+          <button id="model" title="Change model"></button>
+          <button id="swap" class="tool-button">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 5h11.5M10.5 2l3 3-3 3M14 11H2.5M5.5 8l-3 3 3 3" /></svg>
+          </button>
+          <button id="openSettings" class="tool-button" title="Settings" aria-label="Settings">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5h7M12.5 4.5h2M1.5 11.5h2M7.5 11.5h7M8.5 4.5a2 2 0 1 0 4 0a2 2 0 1 0-4 0M3.5 11.5a2 2 0 1 0 4 0a2 2 0 1 0-4 0" /></svg>
+          </button>
+          <label id="allowLabel" title="Let the model edit files, run commands and use the browser in this project without asking"><input type="checkbox" id="allowAll" /> Allow all</label>
+          <label title="Slower, more careful replies"><input type="checkbox" id="think" /> Think</label>
+          <button id="undo" title="Revert the files changed by the last request">Undo</button>
+          <button id="history" title="Open an earlier conversation">History</button>
+          <button id="new">New chat</button>
+        </header>
+        <div id="setup" hidden>
+          <span>Autocomplete and semantic search need two small models (about 4 GB).</span>
+          <button id="install">Install</button>
+        </div>
+        <div id="log" aria-live="polite"></div>
+        <div id="live" hidden><span id="liveLabel"></span> <span id="liveTime"></span><span id="liveText"></span></div>
+        <div id="suggest" hidden></div>
+        <div id="attached" aria-label="Attached files" hidden></div>
+        <form id="form">
+          <button id="attach" type="button" class="tool-button" title="Attach files, or drag them here" aria-label="Attach files">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 7.5l-5.6 5.6a3.2 3.2 0 0 1-4.5-4.5l6-6a2.1 2.1 0 0 1 3 3l-5.9 5.9a1 1 0 0 1-1.5-1.5l5.2-5.2" /></svg>
+          </button>
+          <input id="picker" type="file" multiple hidden />
+          <textarea id="input" rows="3" aria-label="Message" placeholder="Ask, or describe a change. @ adds a file, / lists commands, ! runs a shell command"></textarea>
+          <button id="send" class="primary">Send</button>
+        </form>
+      </section>
+    </main>
+    <footer id="status"><button id="terminalButton">Terminal</button><span id="where"></span><span id="info"></span><button id="context" title="Summarize the conversation to free up context"></button><span id="release"></span></footer>
+    <section id="settings" aria-label="Settings" hidden>
+      <div class="page">
+        <header><h1>Settings</h1><button id="closeSettings">Done</button></header>
+        <h2>Conversations</h2>
+        <p>Every conversation is saved automatically in this project, in <code id="chatFolder"></code>. Git ignores that folder, so chats are not published with your code.</p>
+        <div id="chatList" class="list"></div>
+        <h3>Backup</h3>
+        <p>Keeps a copy of every conversation in another folder, for example one that Google Drive syncs. Deleting a conversation here does not delete its copy.</p>
+        <p><strong id="backupWhere"></strong> <span id="backupState" class="hint"></span></p>
+        <div id="backupActions" class="actions"></div>
+        <p id="driveHint" class="hint">Google Drive was not found on this computer. Install Google Drive for desktop from google.com/drive/download and sign in. A Use Google Drive button then appears here.</p>
+        <h2>MCP servers</h2>
+        <p>MCP servers give the model extra tools, such as access to a database or another app. A server you add runs with your account's permissions, so only add ones you trust.</p>
+        <div id="serverList" class="list"></div>
+        <form id="serverForm">
+          <label>Name <input id="serverName" placeholder="github" /></label>
+          <label class="wide">Command, web address, or pasted JSON settings <textarea id="serverTarget" rows="2" placeholder="npx -y @modelcontextprotocol/server-everything" required></textarea></label>
+          <label class="wide">Environment variables, or headers for a web address, one per line <textarea id="serverExtra" rows="2" placeholder="API_KEY=…" spellcheck="false"></textarea></label>
+          <button class="primary">Add server</button>
+        </form>
+        <h2>Plugins</h2>
+        <p>Works with the commands, skills and MCP servers of Claude Code plugins. Hooks and agents inside a plugin are ignored. Start a command by typing / in the chat.</p>
+        <div id="pluginList" class="list"></div>
+        <form id="pluginForm">
+          <label class="wide">GitHub repository or git address <input id="pluginSource" placeholder="owner/repo" spellcheck="false" /></label>
+          <button class="primary">Find plugins</button>
+          <button id="pluginFolder" type="button">From a folder…</button>
+        </form>
+        <h2>Model</h2>
+        <div class="grid">
+          <label for="setContext">Context limit in tokens</label><input id="setContext" type="number" min="4096" step="1024" />
+          <label for="setSteps">Most steps per request</label><input id="setSteps" type="number" min="1" />
+          <label for="setCompact">Compact automatically when the context is nearly full</label><input id="setCompact" type="checkbox" />
+          <label for="setComplete">Autocomplete while typing</label><input id="setComplete" type="checkbox" />
+          <label for="setUrls">Chat server addresses, one per line</label><textarea id="setUrls" rows="3" spellcheck="false"></textarea>
+          <label for="setModels">Folders with .gguf models, one per line</label><textarea id="setModels" rows="2" spellcheck="false"></textarea>
+        </div>
+      </div>
+    </section>
+    <dialog id="palette"><input id="query" /><div id="results"></div></dialog>
+    <div id="toast" role="status" hidden></div>
+    <script src="app.js"></script>
+  </body>
+</html>

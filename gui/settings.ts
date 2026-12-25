@@ -1,0 +1,208 @@
+import type { Extensions, SettingsView } from "../src/session.ts";
+
+type Tools = { call<T = any>(name: string, ...args: unknown[]): Promise<T>; toast(text: string): void; pick(title: string, options: { label: string; detail?: string; run: () => void }[]): void; opened(): void };
+
+const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+
+function el(tag: string, cls = "", text = ""): HTMLElement {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text) e.textContent = text;
+  return e;
+}
+
+/** The settings page. Everything on it takes effect at once, so there is no save button. */
+export function createSettings({ call, toast, pick, opened }: Tools) {
+  let extensions: Extensions = { commands: [], servers: [], plugins: [] };
+  let view: SettingsView | null = null;
+
+  const attempt = (work: () => Promise<unknown>) => void work().catch((e) => (toast(e.message), refresh(true)));
+  const button = (text: string, run: () => Promise<unknown>, cls = "") => {
+    const b = el("button", cls, text) as HTMLButtonElement;
+    b.type = "button";
+    b.onclick = () => {
+      b.disabled = true;
+      void run()
+        .catch((e) => toast(e.message))
+        .finally(() => (b.disabled = false));
+    };
+    return b;
+  };
+  const toggle = (on: boolean, label: string, run: (on: boolean) => Promise<unknown>) => {
+    const box = el("input") as HTMLInputElement;
+    box.type = "checkbox";
+    box.checked = on;
+    box.setAttribute("aria-label", label);
+    box.onchange = () => attempt(() => run(box.checked));
+    return box;
+  };
+
+  const FIELDS: { id: string; key: keyof SettingsView; list?: boolean }[] = [
+    { id: "setContext", key: "contextLimit" },
+    { id: "setSteps", key: "maxSteps" },
+    { id: "setUrls", key: "chatUrls", list: true },
+    { id: "setModels", key: "modelDirs", list: true },
+  ];
+  const lines = (s: string) => s.split("\n").map((l) => l.trim()).filter(Boolean);
+  for (const f of FIELDS)
+    $<HTMLInputElement>(f.id).onchange = () => {
+      const v = $<HTMLInputElement>(f.id).value;
+      attempt(() => call("changeSettings", { [f.key]: f.list ? lines(v) : Number(v) }).then(() => refresh()));
+    };
+  for (const [id, key] of [["setCompact", "autoCompact"], ["setComplete", "autocomplete"]] as const) $(id).onchange = () => attempt(() => call("changeSettings", { [key]: $<HTMLInputElement>(id).checked }));
+
+  async function refresh(rejected = false) {
+    if ($("settings").hidden) return;
+    const [settings, chats] = await Promise.all([call<SettingsView>("settings"), call<any[]>("conversations")]);
+    view = settings;
+    for (const f of FIELDS) if (rejected || document.activeElement !== $(f.id)) $<HTMLInputElement>(f.id).value = f.list ? (view[f.key] as string[]).join("\n") : String(view[f.key]);
+    $<HTMLInputElement>("setCompact").checked = view.autoCompact;
+    $<HTMLInputElement>("setComplete").checked = view.autocomplete;
+    drawBackup();
+    $("chatFolder").textContent = view.conversationsDir;
+    $("chatList").replaceChildren(
+      ...(chats.length ? [] : [el("p", "hint", "No conversations yet.")]),
+      ...chats.map((c) => {
+        const row = el("div", "item");
+        const about = el("div", "about");
+        about.append(el("strong", "", c.title), el("small", "", `${new Date(c.updated).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })} · ${c.requests} ${c.requests === 1 ? "request" : "requests"}${c.current ? " · open now" : ""}`));
+        row.append(
+          about,
+          button("Open", async () => {
+            await call("openConversation", c.id);
+            hide();
+          }),
+          button("Delete", async () => {
+            if (!confirm(`Delete "${c.title}" from this project?`)) return;
+            await call("deleteConversation", c.id);
+            await refresh();
+          }),
+        );
+        return row;
+      }),
+    );
+  }
+
+  function drawBackup() {
+    if (!view) return;
+    const drive = view.googleDrive[0];
+    const inDrive = !!drive && view.backupDir.startsWith(drive);
+    $("backupWhere").textContent = view.backupDir ? `Copying to ${view.backupDir}${inDrive ? " (Google Drive)" : ""}` : "Off";
+    $("backupActions").replaceChildren(
+      ...(drive && !inDrive ? [button("Use Google Drive", () => call("changeSettings", { backupDir: drive }).then(() => refresh()), "primary")] : []),
+      button("Choose folder…", () => call("chooseBackup").then(() => refresh())),
+      ...(view.backupDir
+        ? [
+            button("Restore", async () => {
+              const n = await call<number>("restoreBackup");
+              toast(n ? `Restored ${n} ${n === 1 ? "conversation" : "conversations"}.` : "Everything in the backup is already here.");
+              await refresh();
+            }),
+            button("Turn off", () => call("changeSettings", { backupDir: "" }).then(() => refresh())),
+          ]
+        : []),
+    );
+    $("driveHint").hidden = !!drive;
+  }
+
+  function drawExtensions() {
+    if ($("settings").hidden) return;
+    $("serverList").replaceChildren(
+      ...(extensions.servers.length ? [] : [el("p", "hint", "No MCP servers yet.")]),
+      ...extensions.servers.map((s) => {
+        const row = el("div", "item");
+        const about = el("div", "about");
+        const state = { off: "Off", starting: "Starting…", ready: `${s.tools.length} ${s.tools.length === 1 ? "tool" : "tools"}, about ${s.tokens} tokens of context`, failed: "Failed" }[s.state];
+        about.append(el("strong", "", s.name), el("small", s.state, `${state} · from ${s.source}`), el("code", "", s.target));
+        if (s.error) about.append(el("pre", "", s.error));
+        if (s.tools.length) about.title = s.tools.join(", ");
+        row.append(
+          toggle(s.enabled, `Use ${s.name}`, async (on) => {
+            if (on && !s.id.startsWith("you:") && !confirm(`${s.name} comes from ${s.source}. Switching it on uses:\n\n${s.target}\n\nOnly continue if you trust it.`)) return drawExtensions();
+            await call("switchServer", s.id, on);
+          }),
+          about,
+          ...(s.state === "failed" ? [button("Retry", () => call("restartServer", s.id))] : []),
+          ...(s.id.startsWith("you:")
+            ? [
+                button("Remove", async () => {
+                  if (confirm(`Remove ${s.name}? Its settings and any tokens you entered are deleted.`)) await call("removeServer", s.id);
+                }),
+              ]
+            : []),
+        );
+        return row;
+      }),
+    );
+    $("pluginList").replaceChildren(
+      ...(extensions.plugins.length ? [] : [el("p", "hint", "No plugins yet.")]),
+      ...extensions.plugins.map((p) => {
+        const row = el("div", "item");
+        const about = el("div", "about");
+        about.append(el("strong", "", `${p.name} ${p.version}`.trim()), el("small", "", p.summary), el("span", "", p.description));
+        if (p.problem) about.append(el("pre", "", p.problem));
+        row.append(
+          toggle(p.enabled, `Use ${p.name}`, (on) => call("switchPlugin", p.name, on)),
+          about,
+          button("Remove", async () => {
+            if (confirm(`Remove the plugin ${p.name}?`)) await call("removePlugin", p.name);
+          }),
+        );
+        return row;
+      }),
+    );
+  }
+
+  $("serverForm").onsubmit = (e) => {
+    e.preventDefault();
+    const [name, target, extra] = ["serverName", "serverTarget", "serverExtra"].map((id) => $<HTMLInputElement>(id));
+    attempt(async () => {
+      await call("addServer", name.value.trim(), target.value.trim(), lines(extra.value));
+      for (const f of [name, target, extra]) f.value = "";
+    });
+  };
+
+  async function choosePlugin(source: string) {
+    if (!source) return;
+    toast("Looking for plugins…");
+    const offers = await call<{ name: string; description: string }[]>("findPlugins", source);
+    const install = async (name: string) => {
+      toast(`Installing ${name}…`);
+      await call("installPlugin", source, name);
+      $<HTMLInputElement>("pluginSource").value = "";
+      toast(`${name} is installed.`);
+    };
+    pick("Choose a plugin to install", offers.map((o) => ({ label: o.name, detail: o.description.slice(0, 90), run: () => attempt(() => install(o.name)) })));
+  }
+  $("pluginForm").onsubmit = (e) => {
+    e.preventDefault();
+    attempt(() => choosePlugin($<HTMLInputElement>("pluginSource").value.trim()));
+  };
+  $("pluginFolder").onclick = () => attempt(async () => choosePlugin((await call<string>("choosePluginFolder")) ?? ""));
+
+  function show() {
+    opened();
+    $("settings").hidden = false;
+    drawExtensions();
+    attempt(() => refresh());
+    $("closeSettings").focus();
+  }
+  function hide() {
+    $("settings").hidden = true;
+  }
+  $("closeSettings").onclick = hide;
+  $("settings").onkeydown = (e) => e.key === "Escape" && hide();
+
+  return {
+    show,
+    hide,
+    update(e: Extensions) {
+      extensions = e;
+      drawExtensions();
+    },
+    backup: (text: string) => void ($("backupState").textContent = text),
+    get commands() {
+      return extensions.commands;
+    },
+  };
+}

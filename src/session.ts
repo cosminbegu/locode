@@ -1,0 +1,955 @@
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, relative, sep } from "node:path";
+import { Agent } from "./agent.ts";
+import { Browser } from "./browser.ts";
+import { decodeText } from "./buffer.ts";
+import { cleanCompletion, type CompletionInput, planCompletion } from "./complete.ts";
+import { cacheDir, type Config, saveConfig } from "./config.ts";
+import { formatDuration } from "./format.ts";
+import { McpHub, parseServers, type ServerConfig, type ServerEntry, type ServerInfo } from "./mcp.ts";
+import { type Command, expandCommand, findPlugins, installPlugin, loadPlugins, type Plugin, projectCommands, readSkill, removePlugin } from "./plugins.ts";
+import { type Backend, type FimTarget, infill, type Message, probe, type ToolCall } from "./llm.ts";
+import { CodeIndex, listEmptyFolders, listFiles } from "./search.ts";
+import { findGgufs, Servers } from "./servers.ts";
+import { type ConversationInfo, Conversations, googleDriveFolders, repair } from "./store.ts";
+import { type Approval, clip, resolveInside, runShell } from "./tools.ts";
+
+export type Entry = { id: number; kind: "user" | "assistant" | "tool" | "notice" | "error"; text: string; detail?: string; state?: "running" | "ok" | "failed"; attached?: string[] };
+export type Attachment = { name: string; text?: string; image?: string };
+export type Status = {
+  root: string;
+  model: string;
+  running: "" | "working" | "thinking" | "approval";
+  thinkingText: string;
+  /** Milliseconds spent on the current request, without time spent waiting for approval. */
+  workedMs: number;
+  thinking: boolean;
+  allowAll: boolean;
+  autocomplete: boolean;
+  semantic: boolean;
+  vision: boolean;
+  needsSetup: boolean;
+  index: string;
+  speed: number;
+  used: number;
+  window: number;
+  canUndo: boolean;
+  /** When the last copy went to the backup folder, or what went wrong. */
+  backup: string;
+};
+export type Extensions = { commands: { name: string; description: string }[]; servers: ServerInfo[]; plugins: { name: string; description: string; version: string; enabled: boolean; summary: string; problem: string }[] };
+export type SettingsView = Pick<Config, "contextLimit" | "maxSteps" | "autoCompact" | "autocomplete" | "backupDir" | "chatUrls" | "modelDirs"> & { googleDrive: string[]; conversationsDir: string };
+export type SessionEvent =
+  | { type: "entry"; entry: Entry }
+  | { type: "entries"; entries: Entry[] }
+  | { type: "status"; status: Status }
+  | { type: "files"; files: string[]; emptyFolders: string[] }
+  | { type: "written"; path: string; text: string | null }
+  | { type: "disk" }
+  | { type: "extensions"; extensions: Extensions }
+  | { type: "approval"; id: number; request: Approval }
+  | { type: "approvalDone" };
+export type ModelChoice = { id: string; label: string; detail: string; active: boolean };
+export type OpenEditor = { path: string; line: number; lineText: string } | null;
+
+const newConversation = () => ({ id: randomUUID() as string, title: "", created: Date.now(), updated: Date.now() });
+
+/** One open project: conversation, model servers, index and file access, with no interface of its own. */
+export class Session {
+  readonly root: string;
+  private cfg: Config;
+  private emit: (e: SessionEvent) => void;
+  private servers: Servers;
+  private index: CodeIndex;
+  private browser: Browser;
+  private agent: Agent | null = null;
+  private fim: FimTarget | null = null;
+  private entries: Entry[] = [];
+  private restored: Message[] | null = null;
+  private nextId = 1;
+  private running: AbortController | null = null;
+  private thinkingText = "";
+  private workedMs = 0;
+  private workingSince = 0;
+  private approval: { id: number; request: Approval; resolve: (v: { ok: boolean; reason?: string }) => void } | null = null;
+  private allowed = new Set<string>();
+  private allowAll = false;
+  /** Choices for this project that stay on this computer. */
+  private choices: { allowAll?: boolean; imported?: boolean; allowedServers?: string[] } = {};
+  private store: Conversations;
+  private conversation = newConversation();
+  private backupState = "";
+  private backupPending = false;
+  private storeProblem = "";
+  private hub: McpHub;
+  private plugins: Plugin[] = [];
+  private commands: Command[] = [];
+  private projectServers = "";
+  private checkpoints: Map<string, { before: string | null; after: string }>[] = [];
+  private shellNotes: string[] = [];
+  private unsaved = new Map<string, string>();
+  private files: string[] = [];
+  private helpersChecked = false;
+  private fimRequest: AbortController | null = null;
+  private fimRetryAt = 0;
+  private statusTimer: NodeJS.Timeout | null = null;
+  private entryTimers = new Map<number, NodeJS.Timeout>();
+  private closed = false;
+
+  constructor(root: string, cfg: Config, emit: (e: SessionEvent) => void) {
+    this.root = root;
+    this.cfg = { ...cfg };
+    this.emit = (e) => this.closed || emit(e);
+    this.servers = new Servers(this.cfg);
+    this.browser = new Browser(cfg.headlessBrowser);
+    this.index = new CodeIndex(root, join(cacheDir(root), "index.db"));
+    this.index.onStatus = () => this.status();
+    this.store = new Conversations(root);
+    this.hub = new McpHub(() => this.extensionsChanged());
+  }
+
+  async start() {
+    this.restore();
+    this.emit({ type: "entries", entries: this.entries });
+    this.loadExtensions();
+    await this.refreshFiles();
+    this.status();
+    const [backends] = await Promise.all([this.servers.backends(), this.startHelpers()]);
+    if (backends[0]) this.useBackend(backends[0]);
+    this.status();
+  }
+
+  private async startHelpers() {
+    const [fim, emb] = await Promise.all([this.cfg.autocomplete ? this.servers.helper("autocomplete") : null, this.servers.helper("embedding")]);
+    if (this.closed) return this.servers.stop();
+    this.fim = fim;
+    this.index.target = emb;
+    this.helpersChecked = true;
+    this.status();
+    void this.index.update(this.files);
+  }
+
+  close() {
+    if (this.closed) return;
+    this.running?.abort();
+    this.answer(false);
+    this.fimRequest?.abort();
+    this.save();
+    if (this.backupPending) this.backupNow();
+    this.closed = true;
+    this.hub.close();
+    this.browser.close();
+    this.servers.stop();
+  }
+
+  // ---- events ----
+
+  private status() {
+    this.statusTimer ??= setTimeout(() => {
+      this.statusTimer = null;
+      const a = this.agent;
+      this.emit({
+        type: "status",
+        status: {
+          root: this.root,
+          model: a?.backend.label ?? "",
+          running: !this.running ? "" : this.approval ? "approval" : this.thinkingText ? "thinking" : "working",
+          thinkingText: this.thinkingText,
+          workedMs: this.worked(),
+          thinking: this.cfg.thinking,
+          allowAll: this.allowAll,
+          autocomplete: !!this.fim,
+          semantic: !!this.index.target,
+          vision: !!a?.backend.vision,
+          needsSetup: this.cfg.startHelpers && this.helpersChecked && ((this.cfg.autocomplete && !this.fim) || !this.index.target),
+          index: this.index.status,
+          speed: a?.lastSpeed ?? 0,
+          used: a?.usedTokens ?? 0,
+          window: a?.window ?? 0,
+          canUndo: this.checkpoints.length > 0,
+          backup: this.backupState,
+        },
+      });
+    }, 50);
+  }
+
+  private begin(): AbortController {
+    this.workedMs = 0;
+    this.workingSince = Date.now();
+    return (this.running = new AbortController());
+  }
+
+  private worked(): number {
+    return this.workedMs + (this.workingSince ? Date.now() - this.workingSince : 0);
+  }
+
+  private add(kind: Entry["kind"], text: string, state?: Entry["state"]): Entry {
+    const entry: Entry = { id: this.nextId++, kind, text, state };
+    this.entries.push(entry);
+    this.emit({ type: "entry", entry });
+    return entry;
+  }
+
+  /** Streaming text arrives per token, so updates are grouped. */
+  private changed(entry: Entry) {
+    if (this.entryTimers.has(entry.id)) return;
+    this.entryTimers.set(
+      entry.id,
+      setTimeout(() => {
+        this.entryTimers.delete(entry.id);
+        this.emit({ type: "entry", entry });
+      }, 40),
+    );
+  }
+
+  private get settingsFile() {
+    return join(cacheDir(this.root), "settings.json");
+  }
+
+  private saveChoices() {
+    writeFileSync(this.settingsFile, JSON.stringify(this.choices), { mode: 0o600 });
+  }
+
+  /** Called after every step, so a crash loses at most the reply being written. */
+  private save() {
+    if (!this.entries.some((e) => e.kind === "user" || e.kind === "assistant")) return;
+    const messages = this.agent && !this.restored ? this.agent.messages.slice(1) : (this.restored ?? []);
+    this.conversation.title ||= this.titleFrom(this.entries);
+    this.conversation.updated = Date.now();
+    try {
+      this.store.save({ version: 1, ...this.conversation, root: this.root, entries: this.entries.slice(-3000), messages });
+      this.storeProblem = "";
+      this.backupPending = !!this.cfg.backupDir;
+    } catch (e) {
+      if (!this.storeProblem) this.add("error", `This conversation could not be saved: ${(e as Error).message}`);
+      this.storeProblem = (e as Error).message;
+    }
+  }
+
+  private titleFrom(entries: Entry[]): string {
+    const first = entries.find((e) => e.kind === "user");
+    return (first?.text || first?.attached?.join(", ") || "Conversation").replace(/\s+/g, " ").slice(0, 80);
+  }
+
+  private backupNow() {
+    if (!this.cfg.backupDir) return void (this.backupState = "");
+    try {
+      this.store.backup(this.cfg.backupDir, this.conversation.id);
+      this.backupPending = false;
+      this.backupState = `Last copied at ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+    } catch (e) {
+      this.backupState = `Not copied: ${(e as Error).message}`;
+    }
+    this.status();
+  }
+
+  private restore() {
+    try {
+      this.choices = JSON.parse(readFileSync(this.settingsFile, "utf8"));
+    } catch {}
+    this.allowAll = this.choices.allowAll === true;
+    try {
+      if (!this.choices.imported) this.importOld();
+      const [last] = this.store.list();
+      if (last) this.show(last.id);
+    } catch (e) {
+      this.add("error", `Earlier conversations could not be opened: ${(e as Error).message}`);
+    }
+  }
+
+  /** Up to version 0.2 the only conversation was kept in the cache folder. */
+  private importOld() {
+    const old = join(cacheDir(this.root), "session.json");
+    if (existsSync(old)) {
+      const s = JSON.parse(readFileSync(old, "utf8"));
+      const at = statSync(old).mtimeMs;
+      if (s.messages?.length) this.store.save({ version: 1, id: randomUUID(), title: this.titleFrom(s.entries), created: at, updated: at, root: this.root, entries: s.entries, messages: repair(s.messages) });
+    }
+    this.choices.imported = true;
+    this.saveChoices();
+  }
+
+  private show(id: string) {
+    const c = this.store.load(id);
+    this.conversation = { id: c.id, title: c.title, created: c.created, updated: c.updated };
+    this.entries = c.entries.map((e) => ({ ...e, id: this.nextId++, ...(e.state === "running" ? { state: "failed" as const } : {}) }));
+    this.restored = c.messages;
+    this.checkpoints = [];
+    this.shellNotes = [];
+    if (this.agent) {
+      this.agent.reset();
+      this.useBackend(this.agent.backend);
+    }
+  }
+
+  // ---- conversations ----
+
+  conversations(): (ConversationInfo & { current: boolean })[] {
+    return this.store.list().map((c) => ({ ...c, current: c.id === this.conversation.id }));
+  }
+
+  openConversation(id: string) {
+    if (this.running) throw new Error("Wait until the model has finished, or press Stop.");
+    if (id === this.conversation.id) return;
+    this.show(id);
+    this.emit({ type: "entries", entries: this.entries });
+    this.status();
+  }
+
+  deleteConversation(id: string) {
+    if (this.running) throw new Error("Wait until the model has finished, or press Stop.");
+    this.store.remove(id);
+    if (id === this.conversation.id) this.newChat();
+  }
+
+  restoreBackup(): number {
+    if (!this.cfg.backupDir) throw new Error("Choose a backup folder first.");
+    return this.store.restore(this.cfg.backupDir);
+  }
+
+  async compact(focus = "") {
+    if (this.running) return;
+    if (!this.agent || this.agent.messages.length < 3) {
+      this.add("notice", this.agent ? "There is nothing to compact yet." : "No chat model is running, so the conversation cannot be compacted.");
+      return;
+    }
+    const agent = this.agent;
+    await this.task("Compact the conversation", async (entry, signal) => {
+      entry.detail = await agent.summarize(signal, focus);
+      entry.text = "Conversation compacted. The model now works from this summary";
+    });
+    this.save();
+    this.backupSoon();
+  }
+
+  /** A slow cloud folder must not hold up the chat, so the copy waits until the reply is finished. */
+  private backupSoon() {
+    if (this.backupPending) setTimeout(() => !this.closed && this.backupPending && this.backupNow(), 200);
+  }
+
+  // ---- settings ----
+
+  settings(): SettingsView {
+    const { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs } = this.cfg;
+    return { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, googleDrive: googleDriveFolders(), conversationsDir: join(this.root, ".locode", "conversations") };
+  }
+
+  async changeSettings(patch: Record<string, unknown>) {
+    const next: Partial<Config> = {};
+    const urls = (v: unknown) =>
+      (v as unknown[]).map(String).map((u) => {
+        if (!/^https?:\/\/[^\s/]+/.test(u)) throw new Error(`${u} is not a web address. Example: http://127.0.0.1:8080`);
+        return u.replace(/\/+$/, "");
+      });
+    const number = (v: unknown, low: number, high: number, name: string) => {
+      const n = Math.round(Number(v));
+      if (!(n >= low && n <= high)) throw new Error(`${name} must be between ${low} and ${high}.`);
+      return n;
+    };
+    if ("contextLimit" in patch) next.contextLimit = number(patch.contextLimit, 4096, 2_000_000, "The context limit");
+    if ("maxSteps" in patch) next.maxSteps = number(patch.maxSteps, 1, 1000, "The step limit");
+    if ("autoCompact" in patch) next.autoCompact = patch.autoCompact === true;
+    if ("autocomplete" in patch) next.autocomplete = patch.autocomplete === true;
+    if ("chatUrls" in patch) next.chatUrls = urls(patch.chatUrls);
+    if ("modelDirs" in patch) next.modelDirs = (patch.modelDirs as unknown[]).map(String);
+    if ("backupDir" in patch) {
+      next.backupDir = String(patch.backupDir);
+      if (next.backupDir && !existsSync(next.backupDir)) throw new Error("This folder does not exist.");
+    }
+    saveConfig(next);
+    Object.assign(this.cfg, next);
+    if (this.agent) Object.assign(this.agent, { contextLimit: this.cfg.contextLimit, maxSteps: this.cfg.maxSteps, autoCompact: this.cfg.autoCompact });
+    if ("autocomplete" in next) this.fim = next.autocomplete ? await this.servers.helper("autocomplete") : null;
+    if ("backupDir" in next) {
+      this.backupState = "";
+      if (next.backupDir) this.backupAll();
+    }
+    this.status();
+  }
+
+  private backupAll() {
+    try {
+      for (const c of this.store.list()) this.store.backup(this.cfg.backupDir, c.id);
+      this.backupState = "All conversations were copied";
+    } catch (e) {
+      this.backupState = `Not copied: ${(e as Error).message}`;
+    }
+  }
+
+  // ---- MCP servers, plugins and skills ----
+
+  private serverHash(name: string, c: ServerConfig) {
+    return createHash("sha256").update(JSON.stringify([name, c])).digest("hex").slice(0, 24);
+  }
+
+  /** Your own servers start by themselves. Ones from the project or a plugin wait until you switch them on. */
+  loadExtensions() {
+    this.plugins = loadPlugins();
+    const on = this.plugins.filter((p) => !this.cfg.disabledPlugins.includes(p.name));
+    this.commands = [...projectCommands(this.root), ...on.flatMap((p) => p.commands)];
+    const servers: ServerEntry[] = Object.entries(this.cfg.mcpServers).map(([name, config]) => ({ id: `you:${name}`, name, source: "you", config, enabled: !this.cfg.disabledMcp.includes(name), cwd: this.root }));
+    const guarded = (id: string, name: string, source: string, config: ServerConfig, vars?: Record<string, string>) =>
+      servers.push({ id, name, source, config, vars, cwd: this.root, enabled: !!this.choices.allowedServers?.includes(this.serverHash(id, config)) });
+    this.projectServers = this.readProjectServers();
+    if (this.projectServers)
+      try {
+        for (const [name, c] of Object.entries(parseServers(JSON.parse(this.projectServers)))) guarded(`project:${name}`, name, "this project", c);
+      } catch (e) {
+        this.add("error", `.mcp.json could not be read: ${(e as Error).message}`);
+      }
+    for (const p of on) for (const [name, c] of Object.entries(p.servers)) guarded(`plugin:${p.name}:${name}`, name, `plugin ${p.name}`, c, { CLAUDE_PLUGIN_ROOT: p.dir });
+    this.hub.sync(servers);
+  }
+
+  private readProjectServers(): string {
+    try {
+      return readFileSync(resolveInside(this.root, ".mcp.json"), "utf8");
+    } catch {
+      return "";
+    }
+  }
+
+  extensions(): Extensions {
+    const count = (n: number, one: string) => (n ? [`${n} ${one}${n === 1 ? "" : "s"}`] : []);
+    return {
+      commands: this.commands.map(({ name, description }) => ({ name, description })),
+      servers: this.hub.info(),
+      plugins: this.plugins.map((p) => ({
+        name: p.name,
+        description: p.description,
+        version: p.version,
+        enabled: !this.cfg.disabledPlugins.includes(p.name),
+        problem: p.problem,
+        summary: [
+          ...count(p.commands.filter((c) => c.kind === "command").length, "command"),
+          ...count(p.commands.filter((c) => c.kind === "skill").length, "skill"),
+          ...count(Object.keys(p.servers).length, "MCP server"),
+          ...(p.ignored.length ? [`${p.ignored.join(" and ")} not supported`] : []),
+        ].join(", "),
+      })),
+    };
+  }
+
+  private extensionsChanged() {
+    this.emit({ type: "extensions", extensions: this.extensions() });
+  }
+
+  addServer(name: string, config: ServerConfig) {
+    if (!/^[\w .-]{1,40}$/.test(name)) throw new Error("Use letters, numbers, spaces, dots or dashes in the name.");
+    parseServers({ mcpServers: { [name]: config } });
+    this.saveServers({ mcpServers: { ...this.cfg.mcpServers, [name]: config }, disabledMcp: this.cfg.disabledMcp.filter((n) => n !== name) });
+  }
+
+  private saveServers(next: Partial<Config>) {
+    saveConfig(next);
+    Object.assign(this.cfg, next);
+    this.loadExtensions();
+  }
+
+  removeServer(id: string) {
+    const { [id.replace(/^you:/, "")]: _, ...rest } = this.cfg.mcpServers;
+    if (id.startsWith("you:")) this.saveServers({ mcpServers: rest });
+  }
+
+  switchServer(id: string, on: boolean) {
+    if (id.startsWith("you:")) {
+      const name = id.slice(4);
+      const others = this.cfg.disabledMcp.filter((n) => n !== name);
+      return this.saveServers({ disabledMcp: on ? others : [...others, name] });
+    }
+    const config = this.guardedConfig(id);
+    if (!config) return;
+    const hash = this.serverHash(id, config);
+    const others = (this.choices.allowedServers ?? []).filter((h) => h !== hash);
+    this.choices.allowedServers = on ? [...others, hash] : others;
+    this.saveChoices();
+    this.loadExtensions();
+  }
+
+  private guardedConfig(id: string): ServerConfig | undefined {
+    if (id.startsWith("project:")) return this.projectServers ? parseServers(JSON.parse(this.projectServers))[id.slice(8)] : undefined;
+    for (const p of this.plugins) for (const [name, c] of Object.entries(p.servers)) if (id === `plugin:${p.name}:${name}`) return c;
+  }
+
+  restartServer(id: string) {
+    this.hub.restart(id);
+  }
+
+  findPlugins(source: string) {
+    return findPlugins(source);
+  }
+
+  async installPlugin(source: string, name: string) {
+    const p = await installPlugin(source, name);
+    this.loadExtensions();
+    return p.name;
+  }
+
+  removePlugin(name: string) {
+    removePlugin(name);
+    this.loadExtensions();
+  }
+
+  switchPlugin(name: string, on: boolean) {
+    const others = this.cfg.disabledPlugins.filter((n) => n !== name);
+    this.saveServers({ disabledPlugins: on ? others : [...others, name] });
+  }
+
+  /** Gives the agent the tools and skills that are available right now. */
+  private equip(agent: Agent) {
+    const skills = this.commands.filter((c) => c.modelMayUse).slice(0, 60);
+    agent.extraTools = [
+      ...this.hub.specs(),
+      ...(skills.length ? [{ name: "use_skill", description: "Open a skill, which holds instructions for a kind of task. Set file to read another file of the skill.", parameters: { type: "object", properties: { name: { type: "string", enum: skills.map((s) => s.name) }, file: { type: "string" } }, required: ["name"] } }] : []),
+    ];
+    agent.setInstructions(skills.length ? `Skills you can open with use_skill. Open one before starting a task it covers:\n${skills.map((s) => `- ${s.name}: ${s.description}`).join("\n")}` : "");
+  }
+
+  private external(name: string, args: Record<string, any>, signal: AbortSignal): Promise<string> | null {
+    if (name === "use_skill") {
+      const skill = this.commands.find((c) => c.modelMayUse && c.name === args.name);
+      return skill ? (async () => readSkill(skill, args.file ? String(args.file) : undefined))() : Promise.reject(new Error(`There is no skill named ${args.name}.`));
+    }
+    const at = this.hub.find(name);
+    if (!at) return null;
+    return (async () => {
+      const verdict = await this.approve({ kind: "mcp", server: at.server, tool: at.tool, args: JSON.stringify(args, null, 2) });
+      if (!verdict.ok) throw new Error(`The user did not allow this tool.${verdict.reason ? ` They said: ${verdict.reason}` : ""}`);
+      return this.hub.call(name, args, signal);
+    })();
+  }
+
+  private useBackend(b: Backend) {
+    if (this.agent) this.agent.backend = b;
+    else this.agent = new Agent(this.root, b, this.cfg);
+    if (this.restored) this.agent.messages.push(...this.restored);
+    this.restored = null;
+    this.status();
+  }
+
+  // ---- files ----
+
+  private rel(abs: string) {
+    return relative(this.root, abs).replaceAll(sep, "/");
+  }
+
+  async refreshFiles() {
+    const [files, emptyFolders] = await Promise.all([listFiles(this.root), listEmptyFolders(this.root)]);
+    this.files = files;
+    this.emit({ type: "files", files, emptyFolders });
+  }
+
+  /** Something outside the app changed the folder. */
+  async diskChanged() {
+    await this.refreshFiles();
+    this.emit({ type: "disk" });
+    if (this.readProjectServers() !== this.projectServers) this.loadExtensions();
+    if (!this.running) void this.index.update(this.files);
+  }
+
+  readFile(path: string): { text: string; mtime: number } {
+    const abs = resolveInside(this.root, path);
+    const st = statSync(abs);
+    if (st.size > 20_000_000) throw new Error("This file is too large to open.");
+    return { text: decodeText(readFileSync(abs)), mtime: st.mtimeMs };
+  }
+
+  /** Refuses to overwrite a version the editor has not seen, unless force is set. */
+  writeFile(path: string, text: string, seenMtime: number | null, force: boolean): { mtime: number } | { conflict: true } {
+    const abs = resolveInside(this.root, path);
+    const current = existsSync(abs) ? statSync(abs).mtimeMs : null;
+    if (!force && current !== null && current !== seenMtime) return { conflict: true };
+    mkdirSync(dirname(abs), { recursive: true });
+    writeFileSync(abs, text);
+    this.unsaved.delete(abs);
+    if (current === null) void this.refreshFiles();
+    return { mtime: statSync(abs).mtimeMs };
+  }
+
+  async create(path: string, kind: "file" | "folder") {
+    const abs = resolveInside(this.root, path);
+    const rel = this.rel(abs);
+    if (rel.toLowerCase().split("/").includes(".git")) throw new Error("Files inside .git cannot be created here.");
+    if (existsSync(abs)) throw new Error(`${rel || "This folder"} already exists.`);
+    mkdirSync(kind === "folder" ? abs : dirname(abs), { recursive: true });
+    if (kind === "file") writeFileSync(abs, "", { flag: "wx" });
+    await this.refreshFiles();
+    return rel;
+  }
+
+  setUnsaved(path: string, text: string | null) {
+    const abs = resolveInside(this.root, path);
+    if (text === null) this.unsaved.delete(abs);
+    else this.unsaved.set(abs, text);
+  }
+
+  private current(abs: string): string | null {
+    return this.unsaved.get(abs) ?? (existsSync(abs) ? decodeText(readFileSync(abs)) : null);
+  }
+
+  private put(abs: string, text: string) {
+    mkdirSync(dirname(abs), { recursive: true });
+    writeFileSync(abs, text);
+    this.unsaved.delete(abs);
+    this.emit({ type: "written", path: this.rel(abs), text });
+  }
+
+  // ---- autocomplete ----
+
+  async complete(input: CompletionInput): Promise<string> {
+    this.fimRequest?.abort();
+    if (!this.fim && this.helpersChecked && this.cfg.autocomplete && Date.now() > this.fimRetryAt) {
+      this.fimRetryAt = Date.now() + 30_000;
+      this.fim = await this.servers.helper("autocomplete");
+      this.status();
+    }
+    const plan = planCompletion(input);
+    if (!this.fim || !plan) return "";
+    const ctl = (this.fimRequest = new AbortController());
+    const { lines, line, col } = input;
+    try {
+      const raw = await infill(this.fim, {
+        prefix: [...lines.slice(Math.max(0, line - 120), line), lines[line].slice(0, col)].join("\n").slice(-6000),
+        suffix: [lines[line].slice(col), ...lines.slice(line + 1, line + 41)].join("\n").slice(0, 2000),
+        extra: input.extra,
+        singleLine: plan.singleLine,
+        signal: ctl.signal,
+      });
+      return cleanCompletion(raw, input, plan.singleLine);
+    } catch {
+      if (!ctl.signal.aborted) {
+        this.fim = null;
+        this.status();
+      }
+      return "";
+    }
+  }
+
+  // ---- approvals ----
+
+  private approvalKey(r: Approval): string {
+    return r.kind === "edit" ? "edit" : r.kind === "command" ? `command ${r.command}` : r.kind === "browser" ? `browser ${r.origin}` : `mcp ${r.server} ${r.tool}`;
+  }
+
+  private approve(request: Approval): Promise<{ ok: boolean; reason?: string }> {
+    if (this.allowAll || this.allowed.has(this.approvalKey(request))) return Promise.resolve({ ok: true });
+    return new Promise((resolve) => {
+      const id = this.nextId++;
+      this.workedMs = this.worked();
+      this.workingSince = 0;
+      this.approval = { id, request, resolve };
+      this.emit({ type: "approval", id, request });
+      this.status();
+    });
+  }
+
+  /** Remembered for this project only, so other projects still ask. */
+  setAllowAll(on: boolean) {
+    this.allowAll = this.choices.allowAll = on;
+    this.saveChoices();
+    if (on) this.answer(true);
+    this.status();
+  }
+
+  decide(id: number, ok: boolean, always: boolean, reason?: string) {
+    if (this.approval?.id !== id) return;
+    if (ok && always) this.allowed.add(this.approvalKey(this.approval.request));
+    this.answer(ok, reason);
+  }
+
+  private answer(ok: boolean, reason?: string) {
+    const a = this.approval;
+    if (!a) return;
+    this.approval = null;
+    this.workingSince = Date.now();
+    a.resolve({ ok, reason });
+    this.emit({ type: "approvalDone" });
+    this.status();
+  }
+
+  // ---- conversation ----
+
+  private describe(c: ToolCall): string {
+    const a = c.args;
+    const names: Record<string, string> = {
+      list_files: `List files ${a.filter ?? ""}`,
+      read_file: `Read ${a.path}${a.start_line > 1 ? ` from line ${a.start_line}` : ""}`,
+      search_text: `Search for ${a.pattern}`,
+      search_code: `Find code: ${a.query}`,
+      edit_file: `Edit ${a.path}`,
+      write_file: `Write ${a.path}`,
+      run_command: `Run ${a.command}`,
+      browser_open: `Open ${a.url}`,
+      browser_read: "Read page",
+      browser_click: `Click element ${a.element}`,
+      browser_type: `Type into element ${a.element}`,
+    };
+    const at = this.hub.find(c.name);
+    if (at) return `${at.server}: ${at.tool}`;
+    if (c.name === "use_skill") return `Open skill ${a.name}`;
+    return (names[c.name] ?? c.name).trim();
+  }
+
+  private async expand(input: string, editor: OpenEditor, attachments: Attachment[]): Promise<string> {
+    const parts: string[] = [];
+    const texts = attachments.filter((a) => a.text !== undefined);
+    // Together, attached files may take about 40% of the context window.
+    const room = Math.floor(((this.agent?.window ?? 8192) * 1.2) / Math.max(1, texts.length));
+    for (const a of texts) {
+      if (a.text!.length > room) this.add("notice", `${a.name} is too long for this model, so its middle part was left out.`);
+      parts.push(`Attached file ${a.name}:\n${clip(a.text!, room)}`);
+    }
+    for (const m of input.matchAll(/(?:^|\s)@([^\s:]+)(?::(\d+)(?:-(\d+))?)?/g)) {
+      try {
+        const text = this.current(resolveInside(this.root, m[1]));
+        if (text === null) {
+          this.add("notice", `@${m[1]} was not found, so it was not attached.`);
+          continue;
+        }
+        const lines = text.split("\n");
+        const from = m[2] ? Number(m[2]) : 1;
+        const to = m[3] ? Number(m[3]) : m[2] ? from : lines.length;
+        parts.push(`${m[1]}:\n${clip(lines.slice(from - 1, to).map((l, i) => `${from + i}\t${l}`).join("\n"), 20_000)}`);
+      } catch (e) {
+        this.add("notice", `@${m[1]}: ${(e as Error).message}`);
+      }
+    }
+    if (editor) parts.push(`The user has ${editor.path} open, with the cursor on line ${editor.line}: ${editor.lineText.trim().slice(0, 200)}`);
+    if (input.split(/\s+/).length > 3) {
+      const hits = await this.index.search(input, 5).catch(() => []);
+      if (hits.length)
+        parts.push(`Possibly relevant code (from a search, may be unrelated):\n${hits.map((h) => `${h.path}:${h.start}-${h.end}  ${h.text.split("\n").find((l) => l.trim())?.trim().slice(0, 100)}`).join("\n")}`);
+    }
+    parts.push(...this.shellNotes);
+    this.shellNotes = [];
+    return parts.length ? `${input}\n\n<context>\n${parts.join("\n\n")}\n</context>` : input;
+  }
+
+  stop() {
+    this.running?.abort();
+    this.answer(false);
+  }
+
+  async send(input: string, editor: OpenEditor, attachments: Attachment[] = []): Promise<void> {
+    if (this.running) return;
+    const ctl = this.begin();
+    this.status();
+    if (input.startsWith("!")) return this.shell(input.slice(1).trim(), ctl);
+    let wanted = input;
+    const slash = input.match(/^\/([\w:.-]+)(?:\s+([\s\S]*))?$/);
+    const command = slash && this.commands.find((c) => c.name === slash[1]);
+    const sent = this.add("user", input);
+    if (attachments.length) {
+      sent.attached = attachments.map((a) => a.name);
+      this.changed(sent);
+    }
+    this.save();
+    const checkpoint: (typeof this.checkpoints)[number] = new Map();
+    let reply: Entry | null = null;
+    let tool: Entry | null = null;
+    try {
+      if (!this.agent || !(await probe(this.agent.backend.url)).length) {
+        const [b] = await this.servers.backends();
+        if (!b) throw new Error("No chat model is running. Choose one from the model menu above the chat.");
+        this.useBackend(b);
+      }
+      if (command) wanted = expandCommand(command, slash![2]?.trim() ?? "");
+      this.equip(this.agent!);
+      let pictures = attachments.filter((a) => a.image);
+      if (pictures.length && !this.agent!.backend.vision) {
+        this.add("notice", `${this.agent!.backend.label} cannot read images, so ${pictures.map((a) => a.name).join(", ")} was not sent.`);
+        pictures = [];
+      }
+      const files = {
+        read: (p: string) => this.current(p),
+        write: (p: string, text: string) => {
+          const before = checkpoint.has(p) ? checkpoint.get(p)!.before : this.current(p);
+          this.put(p, text);
+          checkpoint.set(p, { before, after: text });
+        },
+      };
+      await this.agent!.run(
+        await this.expand(wanted || "Look at what I attached.", editor, attachments),
+        { root: this.root, files, index: this.index, browser: this.browser, approve: (r) => this.approve(r), signal: ctl.signal, external: (name, args) => this.external(name, args, ctl.signal) },
+        {
+          onStep: () => {
+            reply = null;
+            this.thinkingText = "";
+            this.status();
+          },
+          onReasoning: (t) => {
+            this.thinkingText = (this.thinkingText + t).slice(-600);
+            this.status();
+          },
+          onText: (t) => {
+            if (this.thinkingText) {
+              this.thinkingText = "";
+              this.status();
+            }
+            reply ??= this.add("assistant", "");
+            reply.text += t;
+            this.changed(reply);
+          },
+          onToolStart: (c) => {
+            if (reply && /<tool_call>|<function=/.test(reply.text)) {
+              reply.text = reply.text.replace(/<(tool_call|function=)[\s\S]*$/, "").trim();
+              this.changed(reply);
+            }
+            this.thinkingText = "";
+            tool = this.add("tool", this.describe(c), "running");
+            this.status();
+          },
+          onToolEnd: (c, result, ok) => {
+            tool!.state = ok && !/^Command (failed|stopped)/.test(result) ? "ok" : "failed";
+            tool!.detail = clip(result, 6000);
+            this.changed(tool!);
+            if (c.name === "run_command" || c.name.startsWith("mcp__")) this.emit({ type: "disk" });
+            this.save();
+          },
+          onNotice: (t) => this.add("notice", t),
+          onCompact: (phase, summary) => {
+            if (phase === "start") tool = this.add("tool", "Compact the conversation", "running");
+            else {
+              tool!.state = phase === "done" ? "ok" : "failed";
+              tool!.detail = summary;
+              if (phase === "done") tool!.text = "Conversation compacted. The model now works from this summary";
+              this.changed(tool!);
+              reply = null;
+            }
+          },
+        },
+        ctl.signal,
+        pictures.map((a) => a.image!),
+      );
+    } catch (e) {
+      if (ctl.signal.aborted) this.add("notice", "Stopped.");
+      else this.add("error", (e as Error).message === "fetch failed" ? "Lost the connection to the model server." : (e as Error).message);
+    }
+    this.add("notice", `Worked for ${formatDuration(this.worked())}`);
+    if (checkpoint.size) this.checkpoints.push(checkpoint);
+    await this.finish();
+  }
+
+  private async finish() {
+    this.running = null;
+    this.thinkingText = "";
+    for (const e of this.entries)
+      if (e.state === "running") {
+        e.state = "failed";
+        this.changed(e);
+      }
+    this.save();
+    this.backupSoon();
+    this.status();
+    await this.refreshFiles();
+    void this.index.update(this.files);
+  }
+
+  private async shell(command: string, ctl: AbortController) {
+    const entry = this.add("tool", `Run ${command}`, "running");
+    const r = await runShell(command, this.root, { signal: ctl.signal, timeout: 600_000 });
+    entry.state = r.code === 0 ? "ok" : "failed";
+    entry.detail = clip([r.output.trim(), r.note].filter(Boolean).join("\n") || "(no output)", 20_000);
+    this.changed(entry);
+    this.shellNotes.push(`The user ran \`${command}\` (exit code ${r.code}):\n${clip(r.output.trim(), 6000)}`);
+    this.emit({ type: "disk" });
+    await this.finish();
+  }
+
+  newChat() {
+    if (this.running) return;
+    this.agent?.reset();
+    this.restored = null;
+    this.entries = [];
+    this.checkpoints = [];
+    this.shellNotes = [];
+    this.conversation = newConversation();
+    this.emit({ type: "entries", entries: [] });
+    this.status();
+  }
+
+  undo() {
+    if (this.running) return;
+    const cp = this.checkpoints.pop();
+    if (!cp) return;
+    const done: string[] = [];
+    const kept: string[] = [];
+    for (const [abs, { before, after }] of cp) {
+      if (this.current(abs) !== after) kept.push(this.rel(abs));
+      else {
+        if (before === null) {
+          rmSync(abs, { force: true });
+          this.unsaved.delete(abs);
+          this.emit({ type: "written", path: this.rel(abs), text: null });
+        } else this.put(abs, before);
+        done.push(this.rel(abs));
+      }
+    }
+    if (done.length) {
+      this.add("notice", `Reverted ${done.join(", ")}.`);
+      this.shellNotes.push(`The user reverted your last changes to: ${done.join(", ")}.`);
+    }
+    if (kept.length) this.add("notice", `Left alone because it changed since: ${kept.join(", ")}.`);
+    this.status();
+    void this.refreshFiles();
+  }
+
+  setThinking(on: boolean) {
+    this.cfg.thinking = on;
+    if (this.agent) this.agent.thinking = on;
+    this.status();
+  }
+
+  async models(): Promise<ModelChoice[]> {
+    const live = await this.servers.backends();
+    const now = this.agent?.backend;
+    return [
+      ...live.map((b) => ({ id: `live:${b.url}|${b.model}`, label: b.label, detail: `Running in ${b.kind === "ollama" ? "Ollama" : "llama.cpp"}`, active: b.url === now?.url && b.model === now.model })),
+      ...findGgufs(this.cfg.modelDirs)
+        .filter((g) => !live.some((b) => b.label === g.name || b.label === basename(g.path, ".gguf")))
+        .map((g) => ({ id: `file:${g.path}`, label: g.name, detail: `Start it, needs about ${Math.ceil(g.gb * 1.1)} GB of memory`, active: false })),
+    ];
+  }
+
+  private async task(title: string, work: (entry: Entry, signal: AbortSignal) => Promise<void>) {
+    if (this.running) return;
+    const ctl = this.begin();
+    const entry = this.add("tool", title, "running");
+    this.status();
+    try {
+      await work(entry, ctl.signal);
+      entry.state = "ok";
+    } catch (e) {
+      entry.state = "failed";
+      entry.detail = (e as Error).message;
+    }
+    this.changed(entry);
+    this.running = null;
+    this.status();
+  }
+
+  async useModel(id: string) {
+    if (this.running) return;
+    if (id.startsWith("live:")) {
+      const b = (await this.servers.backends()).find((x) => `live:${x.url}|${x.model}` === id);
+      if (b) this.useBackend(b);
+      return;
+    }
+    const gguf = findGgufs(this.cfg.modelDirs).find((g) => `file:${g.path}` === id);
+    if (gguf) await this.task(`Start ${gguf.name}`, async (_, signal) => this.useBackend(await this.servers.startChat(gguf, signal)));
+  }
+
+  async setup() {
+    await this.task("Install the autocomplete and search models", async (entry, signal) => {
+      const progress = (line: string) => {
+        entry.detail = line.slice(0, 200);
+        this.changed(entry);
+      };
+      this.fim = await this.servers.helper("autocomplete", true, progress, signal);
+      this.index.target = await this.servers.helper("embedding", true, progress, signal);
+      entry.detail = undefined;
+    });
+    void this.index.update(this.files);
+  }
+}

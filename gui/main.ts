@@ -1,0 +1,287 @@
+import { execFile } from "node:child_process";
+import { existsSync, type FSWatcher, readFileSync, realpathSync, watch, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, parse, resolve } from "node:path";
+import { app, BrowserWindow, dialog, ipcMain, Menu, type MenuItemConstructorOptions, net, protocol, shell } from "electron";
+import { pathToFileURL } from "node:url";
+import { loadConfig } from "../src/config.ts";
+import { resolveInside } from "../src/tools.ts";
+import { parseServers, splitCommand } from "../src/mcp.ts";
+import { runCommand } from "../src/run.ts";
+import { Session } from "../src/session.ts";
+import { type TerminalId, Terminals } from "./terminal.ts";
+
+const here = import.meta.dirname;
+const mac = process.platform === "darwin";
+let win: BrowserWindow | null = null;
+let session: Session | null = null;
+let terminals: Terminals | null = null;
+let watcher: FSWatcher | null = null;
+let unsavedCount = 0;
+
+protocol.registerSchemesAsPrivileged([{ scheme: "app", privileges: { standard: true, secure: true, supportFetchAPI: true } }]);
+
+const recentFile = () => join(app.getPath("userData"), "last-folder");
+
+/** Apps opened from Finder get a bare PATH, so commands like npm would be missing. */
+async function loadShellPath() {
+  if (process.platform === "win32") return;
+  const out = await new Promise<string>((done) =>
+    execFile(process.env.SHELL || "/bin/zsh", ["-ilc", 'printf "<<%s>>" "$PATH"'], { timeout: 5000 }, (_, stdout) => done(stdout ?? "")),
+  );
+  const path = out.match(/<<(.+)>>/)?.[1];
+  if (path) process.env.PATH = path;
+}
+
+function openFolder(dir: string) {
+  const root = realpathSync(dir);
+  if (root === realpathSync(homedir()) || root === parse(root).root) {
+    dialog.showErrorBox("Choose a project folder", "Open one project folder, not your whole home folder or disk.");
+    return;
+  }
+  session?.close();
+  watcher?.close();
+  unsavedCount = 0;
+  const send = (e: unknown) => win && !win.isDestroyed() && win.webContents.send("event", e);
+  let next: Session;
+  try {
+    next = new Session(root, loadConfig(), send);
+  } catch (e) {
+    dialog.showErrorBox("Could not open the folder", (e as Error).message);
+    return;
+  }
+  session = next;
+  terminals?.close();
+  terminals = new Terminals(root, send);
+  writeFileSync(recentFile(), root);
+  win?.setTitle(`${root.split(/[\\/]/).pop()} - locode`);
+  send({ type: "opened", root });
+  let timer: NodeJS.Timeout | null = null;
+  try {
+    watcher = watch(root, { recursive: true }, (_, name) => {
+      if (name && /(^|[\\/])(\.git|node_modules)([\\/]|$)/.test(String(name))) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => session === next && void next.diskChanged(), 400);
+    });
+    watcher.on("error", () => {});
+  } catch {}
+  void next.start();
+}
+
+function confirmDiscard(action: string): boolean {
+  if (!unsavedCount || !win) return true;
+  return dialog.showMessageBoxSync(win, { type: "warning", message: `You have unsaved changes in ${unsavedCount} ${unsavedCount === 1 ? "file" : "files"}.`, buttons: [`${action} Without Saving`, "Cancel"], defaultId: 1, cancelId: 1 }) === 0;
+}
+
+async function pickFolder(): Promise<string> {
+  const r = await dialog.showOpenDialog(win!, { properties: ["openDirectory", "createDirectory"] });
+  return r.filePaths[0] ?? "";
+}
+
+async function chooseFolder() {
+  if (!win || !confirmDiscard("Open")) return;
+  const dir = await pickFolder();
+  if (dir) openFolder(dir);
+}
+
+function buildMenu() {
+  const cmd = (label: string, accelerator: string | undefined, id: string): MenuItemConstructorOptions => ({ label, accelerator, click: () => win?.webContents.send("command", id) });
+  const sepr: MenuItemConstructorOptions = { type: "separator" };
+  Menu.setApplicationMenu(
+    Menu.buildFromTemplate([
+      ...(mac
+        ? [{ label: "locode", submenu: [{ role: "about" }, sepr, cmd("Settings…", "Cmd+,", "settings"), sepr, { role: "services" }, sepr, { role: "hide" }, { role: "hideOthers" }, { role: "unhide" }, sepr, { role: "quit" }] } as MenuItemConstructorOptions]
+        : []),
+      {
+        label: "File",
+        submenu: [
+          { label: "Open Folder…", accelerator: "CmdOrCtrl+O", click: () => void chooseFolder() },
+          cmd("New File…", "CmdOrCtrl+N", "newFile"),
+          cmd("New Folder…", "CmdOrCtrl+Alt+N", "newFolder"),
+          cmd("Go to File…", "CmdOrCtrl+P", "quickOpen"),
+          sepr,
+          cmd("Save", "CmdOrCtrl+S", "save"),
+          cmd("Close Tab", "CmdOrCtrl+W", "closeTab"),
+          ...(mac ? [] : [sepr, cmd("Settings…", "Ctrl+,", "settings"), sepr, { role: "quit" } as MenuItemConstructorOptions]),
+        ],
+      },
+      { role: "editMenu" },
+      {
+        label: "View",
+        submenu: [cmd("Toggle File Tree", "CmdOrCtrl+B", "toggleTree"), cmd("Swap Files and Chat Sides", undefined, "swapSides"), cmd("Focus Chat", "CmdOrCtrl+L", "focusChat"), cmd("Ask About Selection", "CmdOrCtrl+Shift+L", "askSelection"), sepr, { role: "zoomIn" }, { role: "zoomOut" }, { role: "resetZoom" }, sepr, { role: "togglefullscreen" }, { role: "toggleDevTools" }],
+      },
+      { label: "Run", submenu: [cmd("Run File", "F5", "runFile"), cmd("Stop Run", "Shift+F5", "stopRun"), sepr, cmd("Toggle Terminal", "Ctrl+`", "toggleTerminal")] },
+      { label: "Chat", submenu: [cmd("New Chat", "CmdOrCtrl+Shift+N", "newChat"), cmd("Conversation History…", "CmdOrCtrl+Shift+H", "history"), cmd("Compact Conversation", undefined, "compact"), sepr, cmd("Undo Last Changes", undefined, "undoTurn"), cmd("Stop", undefined, "stop")] },
+      { role: "windowMenu" },
+      ...(mac ? [] : [{ label: "Help", submenu: [{ role: "about" }] } as MenuItemConstructorOptions]),
+    ]),
+  );
+}
+
+const need = () => {
+  if (!session) throw new Error("No folder is open.");
+  return session;
+};
+const terminalId = (id: unknown): TerminalId => (id === "run" ? "run" : "shell");
+const handlers: Record<string, (...args: any[]) => unknown> = {
+  chooseFolder,
+  read: (path) => need().readFile(String(path)),
+  write: (path, text, mtime, force) => need().writeFile(String(path), String(text), mtime, force === true),
+  create: (path, kind) => need().create(String(path), kind === "folder" ? "folder" : "file"),
+  unsaved: (path, text) => need().setUnsaved(String(path), text),
+  unsavedCount: (n) => void (unsavedCount = Number(n) || 0),
+  complete: (input) => need().complete(input),
+  send: (text, editor, attached) =>
+    void need().send(
+      String(text),
+      editor,
+      (Array.isArray(attached) ? attached : []).map((a) => ({ name: String(a.name), ...(typeof a.image === "string" ? { image: a.image } : { text: String(a.text ?? "") }) })),
+    ),
+  stop: () => need().stop(),
+  decide: (id, ok, always, reason) => need().decide(id, ok === true, always === true, reason ? String(reason) : undefined),
+  newChat: () => need().newChat(),
+  undoTurn: () => need().undo(),
+  thinking: (on) => need().setThinking(on === true),
+  allowAll: (on) => need().setAllowAll(on === true),
+  terminalStart: () => (need(), terminals!.start("shell")),
+  terminalWrite: (id, data) => terminals?.write(terminalId(id), String(data)),
+  terminalResize: (cols, rows) => terminals?.resize(Number(cols), Number(rows)),
+  terminalStop: () => terminals?.stop("run"),
+  /** Returns the command that was started, or null when the file was opened in the default browser instead. */
+  runFile: async (path) => {
+    const abs = resolveInside(need().root, String(path));
+    if (/\.html?$/i.test(abs)) {
+      const failed = await shell.openPath(abs);
+      if (failed) throw new Error(failed);
+      return null;
+    }
+    const command = runCommand(need().root, String(path));
+    if (!command) throw new Error(`locode does not know how to run ${path}. Use the terminal instead.`);
+    terminals!.start("run", command);
+    return command;
+  },
+  runScript: (name) => {
+    if (!/^[\w:.@/-]+$/.test(String(name)) || String(name).startsWith("-")) throw new Error("This script name cannot be run from here.");
+    const command = `npm run ${name}`;
+    need();
+    terminals!.start("run", command);
+    return command;
+  },
+  conversations: () => need().conversations(),
+  openConversation: (id) => need().openConversation(String(id)),
+  deleteConversation: (id) => need().deleteConversation(String(id)),
+  compact: (focus) => void need().compact(String(focus ?? "")),
+  settings: () => need().settings(),
+  changeSettings: (patch) => need().changeSettings(Object(patch)),
+  chooseBackup: async () => {
+    const dir = await pickFolder();
+    if (dir) await need().changeSettings({ backupDir: dir });
+  },
+  restoreBackup: () => need().restoreBackup(),
+  addServer: (name, target, extra) => {
+    // A pasted block of settings from another app's instructions can hold several servers.
+    if (String(target).startsWith("{")) {
+      let servers: ReturnType<typeof parseServers>;
+      try {
+        const json = JSON.parse(target);
+        servers = parseServers(json.command || json.url ? { [String(name) || "server"]: json } : json);
+      } catch (e) {
+        throw new Error(`These settings could not be read: ${(e as Error).message}`);
+      }
+      for (const [n, c] of Object.entries(servers)) need().addServer(n, c);
+      return;
+    }
+    const pairs = Object.fromEntries(
+      (extra as string[]).map((line) => {
+        const m = String(line).match(/^([\w-]+)\s*[=:]\s*(.*)$/);
+        if (!m) throw new Error(`Write "${line}" as NAME=value.`);
+        return [m[1], m[2]];
+      }),
+    );
+    if (/^https?:/i.test(target)) return need().addServer(String(name), { type: "http", url: String(target), headers: pairs });
+    const [command, ...args] = splitCommand(String(target));
+    if (!command) throw new Error("Enter the command that starts the server, or its web address.");
+    return need().addServer(String(name), { command, args, env: pairs });
+  },
+  removeServer: (id) => need().removeServer(String(id)),
+  switchServer: (id, on) => need().switchServer(String(id), on === true),
+  restartServer: (id) => need().restartServer(String(id)),
+  findPlugins: (source) => need().findPlugins(String(source)),
+  installPlugin: (source, name) => need().installPlugin(String(source), String(name)),
+  removePlugin: (name) => need().removePlugin(String(name)),
+  switchPlugin: (name, on) => need().switchPlugin(String(name), on === true),
+  choosePluginFolder: pickFolder,
+  models: () => need().models(),
+  useModel: (id) => void need().useModel(String(id)),
+  setup: () => void need().setup(),
+};
+
+async function createWindow() {
+  win = new BrowserWindow({
+    width: 1440,
+    height: 900,
+    minWidth: 760,
+    minHeight: 480,
+    title: "locode",
+    backgroundColor: "#16181d",
+    webPreferences: { preload: join(here, "preload.cjs"), contextIsolation: true, sandbox: true, nodeIntegration: false },
+  });
+  win.webContents.on("will-navigate", (e) => e.preventDefault());
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:/.test(url)) void shell.openExternal(url);
+    return { action: "deny" };
+  });
+  win.on("close", (e) => {
+    if (!confirmDiscard("Close")) e.preventDefault();
+    else unsavedCount = 0;
+  });
+  win.on("closed", () => {
+    win = null;
+    session?.close();
+    session = null;
+    terminals?.close();
+    watcher?.close();
+  });
+  await win.loadURL("app://locode/index.html");
+  const arg = process.argv.slice(app.isPackaged ? 1 : 2).find((a) => !a.startsWith("-"));
+  let last = "";
+  try {
+    last = readFileSync(recentFile(), "utf8");
+  } catch {}
+  const dir = arg ? resolve(arg) : last;
+  if (dir && existsSync(dir)) openFolder(dir);
+}
+
+if (!app.requestSingleInstanceLock()) app.quit();
+else {
+  app.on("second-instance", () => {
+    if (win?.isMinimized()) win.restore();
+    win?.focus();
+  });
+  void app.whenReady().then(async () => {
+    const ui = join(here, "ui");
+    protocol.handle("app", (req) => {
+      const file = join(ui, decodeURIComponent(new URL(req.url).pathname));
+      if (!file.startsWith(ui)) return new Response("Not found", { status: 404 });
+      return net.fetch(pathToFileURL(file).href);
+    });
+    for (const [name, fn] of Object.entries(handlers))
+      ipcMain.handle(name, async (e, ...args) => {
+        if (!e.senderFrame?.url.startsWith("app://locode/")) throw new Error("Refused.");
+        // Errors are returned as data because Electron prefixes thrown ones with internal text.
+        try {
+          return { value: await fn(...args) };
+        } catch (err) {
+          return { error: (err as Error).message };
+        }
+      });
+    buildMenu();
+    await loadShellPath();
+    await createWindow();
+  });
+  app.on("window-all-closed", () => app.quit());
+  app.on("will-quit", () => {
+    session?.close();
+    terminals?.close();
+  });
+}

@@ -1,0 +1,81 @@
+# locode
+
+A desktop code editor for AI models that run on your own computer, through [llama.cpp](https://github.com/ggml-org/llama.cpp) or [Ollama](https://ollama.com). Your code and conversations go to your local model server, not to a cloud AI service.
+
+> Early version. It is developed and tested on an Apple Silicon Mac. The Windows build has not been tested yet, and Ollama support has only been tested against a simulated server.
+
+## What it does
+
+- **Autocomplete** from a small dedicated model, separate from the chat model.
+- **Chat that can work on your project.** The model can read, search and edit files, run commands and use a separate browser window. It asks before each change unless you turn on **Allow all**.
+- **Undo** reverts the file edits from the last request.
+- **Attach files** by dragging them into the chat, pasting an image, or typing `@` and a file name. Images need a model with vision.
+- **Saved conversations.** Every chat is kept in the project's `.locode` folder and can be reopened from **History**. Git ignores that folder. You can also copy chats to a backup folder, such as one Google Drive for desktop keeps in sync, and restore them from there.
+- **Compact.** `/compact` replaces a long conversation with a summary and your own messages, and happens automatically when the context is nearly full.
+- **MCP servers and plugins.** Add MCP servers by command or web address, and use the commands, skills and MCP servers of Claude Code plugins. Plugin hooks and agents are not supported, and neither are MCP servers that need a browser sign-in.
+- **Terminal and Run button** for the open file or a `package.json` script.
+- **Code search** by keyword, and by meaning when the small search model is installed.
+
+## Download
+
+Installers for Apple Silicon Macs and 64-bit Windows are on the [releases page](https://github.com/cosminbegu/locode/releases). They are not code-signed, so macOS and Windows will warn you. On a Mac, if the app is blocked, allow it under System Settings > Privacy & Security.
+
+You also need Ollama running, or `llama-server` from llama.cpp on your PATH or in a `llama.cpp` folder in your home folder.
+
+## Run from source
+
+You need [Node.js](https://nodejs.org) 24 or newer, and either Ollama running or `llama-server` from llama.cpp.
+
+```sh
+git clone https://github.com/cosminbegu/locode.git
+cd locode
+npm install
+npm start
+```
+
+locode looks for a chat model on ports 8080, 8183 and 11434 of your computer. You can also start a `.gguf` file from your home folder, or from `models` inside it, by clicking the model name above the chat.
+
+With llama.cpp, the **Install** button downloads two small models (about 4 GB) for autocomplete and search. With Ollama, name the models to use in the settings file.
+
+## Build installers
+
+```sh
+npm run dist:mac
+npm run dist:win
+```
+
+The results are written to `release/`. They are not code-signed, so macOS and Windows may warn when you open them.
+
+## Settings
+
+Most settings are on the settings page (the sliders button above the chat). They are stored in `~/.config/locode/config.json`:
+
+```json
+{
+  "chatUrls": ["http://127.0.0.1:8080"],
+  "ollamaFimModel": "qwen2.5-coder:1.5b-base",
+  "ollamaEmbedModel": "nomic-embed-text",
+  "modelDirs": ["/path/to/models"],
+  "contextLimit": 65536
+}
+```
+
+Every setting is listed in [src/config.ts](src/config.ts).
+
+## Safety
+
+**Allow all** lets the model run any command with your user account's permissions, without asking. File edits are limited to the project folder, but commands are not. Undo covers file edits only, not what a command or MCP server did. The setting is remembered for each project.
+
+MCP servers you add yourself start with the app. Servers that come with a project or a plugin stay off until you switch them on, because starting one runs a program on your computer. Tokens you enter for a server are stored as plain text in the settings file, which only your user account can read.
+
+## Development
+
+```sh
+npm test         # tests
+npm run check    # types
+npm run tui      # terminal version
+```
+
+## Licence
+
+[MIT](LICENSE)

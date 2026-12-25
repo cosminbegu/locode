@@ -1,0 +1,1093 @@
+import { FitAddon } from "@xterm/addon-fit";
+import { Terminal } from "@xterm/xterm";
+import "@xterm/xterm/css/xterm.css";
+import * as monaco from "monaco-editor";
+import { formatDuration } from "../src/format.ts";
+import { createSettings } from "./settings.ts";
+import type { TerminalEvent, TerminalId } from "./terminal.ts";
+import type { Attachment, Entry, ModelChoice, SessionEvent, Status } from "../src/session.ts";
+
+declare const __VERSION__: string;
+type Bridge = { platform: string; call(name: string, ...args: unknown[]): Promise<{ value?: any; error?: string }>; onEvent(fn: (e: any) => void): void; onCommand(fn: (id: string) => void): void };
+const bridge = (window as any).locode as Bridge;
+const mac = bridge.platform === "darwin";
+const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+
+const WORKERS: Record<string, string> = { typescript: "ts", javascript: "ts", json: "json", css: "css", scss: "css", less: "css", html: "html" };
+(self as any).MonacoEnvironment = { getWorker: (_: string, label: string) => new Worker(`${WORKERS[label] ?? "editor"}.worker.js`) };
+
+async function call<T = any>(name: string, ...args: unknown[]): Promise<T> {
+  const r = await bridge.call(name, ...args);
+  if (r.error !== undefined) throw new Error(r.error);
+  return r.value;
+}
+const run = (p: Promise<unknown>) => void p.catch((e) => toast(e.message));
+
+function el(tag: string, cls = "", text = ""): HTMLElement {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text) e.textContent = text;
+  return e;
+}
+
+let toastTimer = 0;
+function toast(text: string) {
+  $("toast").textContent = text;
+  $("toast").hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => ($("toast").hidden = true), 5000);
+}
+
+// ---- editor ----
+
+monaco.editor.defineTheme("locode", {
+  base: "vs-dark",
+  inherit: true,
+  rules: [],
+  colors: { "editor.background": "#16181d", "editorGutter.background": "#16181d", "editor.lineHighlightBackground": "#20242c", "editorGhostText.foreground": "#7c8596" },
+});
+// Without the project's installed packages the checker would underline every import.
+for (const d of [monaco.typescript.typescriptDefaults, monaco.typescript.javascriptDefaults]) {
+  d.setDiagnosticsOptions({ noSemanticValidation: true });
+  d.setCompilerOptions({ allowNonTsExtensions: true, allowJs: true, jsx: monaco.typescript.JsxEmit.Preserve, target: monaco.typescript.ScriptTarget.ESNext });
+}
+
+const editor = monaco.editor.create($("editor"), {
+  model: null,
+  theme: "locode",
+  automaticLayout: true,
+  fontSize: 13,
+  minimap: { enabled: false },
+  scrollBeyondLastLine: false,
+  inlineSuggest: { enabled: true },
+  quickSuggestions: false,
+  wordBasedSuggestions: "off",
+  fixedOverflowWidgets: true,
+  dropIntoEditor: { enabled: false },
+});
+const diff = monaco.editor.createDiffEditor($("diff"), { theme: "locode", automaticLayout: true, readOnly: true, fontSize: 13, minimap: { enabled: false }, hideUnchangedRegions: { enabled: true }, useInlineViewWhenSpaceIsLimited: true });
+
+type Tab = { path: string; model: monaco.editor.ITextModel; mtime: number | null; saved: number; view: monaco.editor.ICodeEditorViewState | null; timer: number; forceNext: boolean };
+let tabs: Tab[] = [];
+let active: Tab | null = null;
+let files: string[] = [];
+let emptyFolders: string[] = [];
+let root = "";
+const isDirty = (t: Tab) => t.model.getAlternativeVersionId() !== t.saved;
+
+function pushUnsaved(t: Tab) {
+  clearTimeout(t.timer);
+  t.timer = 0;
+  return call("unsaved", t.path, isDirty(t) ? t.model.getValue() : null);
+}
+
+async function openFile(path: string) {
+  let t = tabs.find((x) => x.path === path);
+  if (!t) {
+    let file: { text: string; mtime: number | null };
+    try {
+      file = await call("read", path);
+    } catch (e) {
+      return toast(`${path}: ${(e as Error).message}`);
+    }
+    t = tabs.find((x) => x.path === path);
+    if (!t) {
+      const uri = monaco.Uri.from({ scheme: "file", path: `/${path}` });
+      const model = monaco.editor.createModel(file.text, undefined, uri);
+      const made: Tab = { path, model, mtime: file.mtime, saved: model.getAlternativeVersionId(), view: null, timer: 0, forceNext: false };
+      model.onDidChangeContent(() => {
+        clearTimeout(made.timer);
+        made.timer = window.setTimeout(() => run(pushUnsaved(made)), 150);
+        drawTabs();
+      });
+      tabs.push(made);
+      t = made;
+    }
+  }
+  activate(t);
+}
+
+function activate(t: Tab | null) {
+  if (active) active.view = editor.saveViewState();
+  active = t;
+  editor.setModel(t?.model ?? null);
+  if (t?.view) editor.restoreViewState(t.view);
+  if (t) editor.focus();
+  $("run").hidden = !t || !RUNNABLE.test(t.path);
+  $("welcome").hidden = !!t;
+  drawTabs();
+  drawTree();
+  drawWhere();
+}
+
+const RUNNABLE = /(^|\/)package\.json$|\.(py|[cm]?[jt]s|rb|php|pl|lua|go|java|swift|r|dart|rs|sh|bash|zsh|fish|ps1|bat|cmd|html?)$/i;
+
+let reportedUnsaved = 0;
+function drawTabs() {
+  const count = tabs.filter(isDirty).length;
+  if (count !== reportedUnsaved) run(call("unsavedCount", (reportedUnsaved = count)));
+  $("tabs").replaceChildren(
+    ...tabs.map((t) => {
+      const box = el("div", `tab${t === active ? " active" : ""}`);
+      const name = el("button", "", t.path.split("/").pop());
+      name.title = t.path;
+      name.onclick = () => activate(t);
+      box.onauxclick = (e) => e.button === 1 && closeTab(t);
+      const close = el("button", "close", isDirty(t) ? "●" : "×");
+      close.setAttribute("aria-label", `Close ${t.path}`);
+      close.onclick = () => closeTab(t);
+      box.append(name, close);
+      return box;
+    }),
+  );
+}
+
+function closeTab(t: Tab | null, force = false) {
+  if (!t) return;
+  if (!force && isDirty(t) && !confirm(`Close ${t.path} without saving your changes?`)) return;
+  clearTimeout(t.timer);
+  run(call("unsaved", t.path, null));
+  const at = tabs.indexOf(t);
+  tabs = tabs.filter((x) => x !== t);
+  if (t === active) activate(tabs[Math.min(at, tabs.length - 1)] ?? null);
+  t.model.dispose();
+  drawTabs();
+}
+
+async function save(t: Tab | null) {
+  if (!t) return;
+  const version = t.model.getAlternativeVersionId();
+  const r = await call("write", t.path, t.model.getValue(), t.mtime, t.forceNext);
+  t.forceNext = false;
+  if (r.conflict) {
+    t.forceNext = true;
+    return toast("This file changed on disk since you opened it. Save again to overwrite it.");
+  }
+  t.mtime = r.mtime;
+  t.saved = version;
+  await pushUnsaved(t);
+  drawTabs();
+}
+
+function replaceText(t: Tab, text: string) {
+  if (t.model.getValue() !== text) {
+    t.model.pushStackElement();
+    t.model.pushEditOperations([], [{ range: t.model.getFullModelRange(), text }], () => null);
+    t.model.pushStackElement();
+  }
+  t.saved = t.model.getAlternativeVersionId();
+}
+
+async function syncFromDisk() {
+  for (const t of [...tabs]) {
+    if (isDirty(t) || t.mtime === null) continue;
+    const version = t.model.getAlternativeVersionId();
+    const file = await call("read", t.path).catch(() => null);
+    if (!file || file.mtime === t.mtime || t.model.isDisposed() || t.model.getAlternativeVersionId() !== version) continue;
+    t.mtime = file.mtime;
+    replaceText(t, file.text);
+  }
+  drawTabs();
+}
+
+monaco.languages.registerInlineCompletionsProvider({ pattern: "**" }, {
+  debounceDelayMs: 80,
+  async provideInlineCompletions(model, pos, _ctx, token) {
+    if (!status?.autocomplete || model !== active?.model) return { items: [] };
+    const extra = tabs
+      .filter((t) => t !== active)
+      .slice(-2)
+      .map((t) => {
+        const line = t.view?.cursorState[0]?.position.lineNumber ?? 1;
+        const last = t.model.getLineCount();
+        return { filename: t.path, text: t.model.getValueInRange({ startLineNumber: Math.max(1, line - 30), startColumn: 1, endLineNumber: Math.min(last, line + 30), endColumn: 1 }).slice(0, 2500) };
+      });
+    const text = await call<string>("complete", { lines: model.getLinesContent(), line: pos.lineNumber - 1, col: pos.column - 1, path: active.path, extra });
+    if (!text || token.isCancellationRequested) return { items: [] };
+    return { items: [{ insertText: text, range: new monaco.Range(pos.lineNumber, pos.column, pos.lineNumber, pos.column) }] };
+  },
+  disposeInlineCompletions() {},
+});
+
+function drawWhere() {
+  const p = editor.getPosition();
+  $("where").textContent = active && p ? `${active.path}   Ln ${p.lineNumber}, Col ${p.column}` : root;
+}
+editor.onDidChangeCursorPosition(drawWhere);
+
+// ---- file tree ----
+
+const expanded = new Set<string>();
+/** The folder last clicked, "" for the project itself, or null to follow the open file. */
+let selected: string | null = null;
+let creating: { kind: "file" | "folder"; base: string; row: HTMLElement; input: HTMLInputElement } | null = null;
+let drawing = false;
+
+function startCreate(kind: "file" | "folder") {
+  if (!root) return toast("Open a folder first.");
+  $("tree").hidden = false;
+  const base = selected ?? active?.path.split("/").slice(0, -1).join("/") ?? "";
+  const parts = base.split("/").filter(Boolean);
+  parts.forEach((_, i) => expanded.add(parts.slice(0, i + 1).join("/")));
+  const row = el("div", "row naming");
+  row.style.paddingLeft = `${10 + parts.length * 13}px`;
+  const name = el("input") as HTMLInputElement;
+  name.placeholder = kind === "file" ? "File name" : "Folder name";
+  name.setAttribute("aria-label", `${name.placeholder} in ${base || "the project"}`);
+  name.spellcheck = false;
+  row.append(name);
+  const mine = (creating = { kind, base, row, input: name });
+  const end = () => {
+    if (creating !== mine) return;
+    creating = null;
+    drawTree();
+  };
+  name.onkeydown = (e) => {
+    if (e.isComposing) return;
+    if (e.key === "Escape") end();
+    if (e.key === "Enter") run(finishCreate(mine));
+  };
+  name.onblur = () => !drawing && document.hasFocus() && end();
+  drawTree();
+  row.scrollIntoView({ block: "nearest" });
+}
+
+async function finishCreate(c: NonNullable<typeof creating>) {
+  const typed = c.input.value.trim().replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
+  if (!typed || c.input.readOnly) return;
+  c.input.readOnly = true;
+  let path: string;
+  try {
+    path = await call<string>("create", c.base ? `${c.base}/${typed}` : typed, c.kind);
+  } catch (e) {
+    c.input.readOnly = false;
+    throw e;
+  }
+  if (creating === c) creating = null;
+  const parts = path.split("/");
+  parts.slice(0, -1).forEach((_, i) => expanded.add(parts.slice(0, i + 1).join("/")));
+  if (c.kind === "file") {
+    selected = null;
+    return openFile(path);
+  }
+  selected = path;
+  expanded.add(path);
+  drawTree();
+  if (!emptyFolders.includes(path)) toast(`Created ${path}. Folders with this name are hidden from the list.`);
+}
+
+function drawTree() {
+  type Dir = { dirs: Map<string, Dir>; files: string[] };
+  const top: Dir = { dirs: new Map(), files: [] };
+  for (const f of files) {
+    const parts = f.split("/");
+    let d = top;
+    for (const p of parts.slice(0, -1)) {
+      if (!d.dirs.has(p)) d.dirs.set(p, { dirs: new Map(), files: [] });
+      d = d.dirs.get(p)!;
+    }
+    d.files.push(parts.at(-1)!);
+  }
+  for (const f of emptyFolders) {
+    let d = top;
+    for (const p of f.split("/")) {
+      if (!d.dirs.has(p)) d.dirs.set(p, { dirs: new Map(), files: [] });
+      d = d.dirs.get(p)!;
+    }
+  }
+  const rows: HTMLElement[] = [];
+  const add = (label: string, path: string, depth: number, dir: boolean) => {
+    const open = expanded.has(path);
+    const row = el("button", `row${dir ? " dir" : ""}${(dir ? path === selected : path === active?.path) ? " active" : ""}`);
+    row.style.paddingLeft = `${10 + depth * 13}px`;
+    row.append(el("span", "icon", dir ? (open ? "▾" : "▸") : ""), el("span", "", label));
+    row.setAttribute("role", "treeitem");
+    if (dir) row.setAttribute("aria-expanded", String(open));
+    row.onclick = () => {
+      selected = dir ? path : null;
+      if (!dir) return run(openFile(path));
+      open ? expanded.delete(path) : expanded.add(path);
+      drawTree();
+    };
+    if (!dir) {
+      row.draggable = true;
+      row.ondragstart = (e) => e.dataTransfer!.setData(TREE_FILE, path);
+    }
+    rows.push(row);
+  };
+  const walk = (d: Dir, base: string, depth: number) => {
+    if (creating && base === (creating.base && `${creating.base}/`)) rows.push(creating.row);
+    for (const [name, sub] of [...d.dirs].sort((a, b) => a[0].localeCompare(b[0]))) {
+      add(name, base + name, depth, true);
+      if (expanded.has(base + name)) walk(sub, `${base}${name}/`, depth + 1);
+    }
+    for (const f of d.files.sort((a, b) => a.localeCompare(b))) add(f, base + f, depth, false);
+  };
+  walk(top, "", 0);
+  drawing = true;
+  $("files").replaceChildren(...rows);
+  if (creating) creating.input.focus();
+  drawing = false;
+}
+$("files").onclick = (e) => {
+  if (e.target !== $("files")) return;
+  selected = "";
+  drawTree();
+};
+
+// ---- chat ----
+
+let status: Status | null = null;
+const shown = new Map<number, HTMLElement>();
+
+function inline(parent: HTMLElement, text: string) {
+  for (const p of text.split(/(`[^`]+`|\*\*[^*]+\*\*)/)) {
+    if (p.length > 2 && p.startsWith("`") && p.endsWith("`")) parent.append(el("code", "", p.slice(1, -1)));
+    else if (p.length > 4 && p.startsWith("**") && p.endsWith("**")) parent.append(el("strong", "", p.slice(2, -2)));
+    else if (p) parent.append(p);
+  }
+}
+
+/** Builds elements from text and never parses HTML, so model output cannot inject markup. */
+function markdown(text: string): HTMLElement[] {
+  const out: HTMLElement[] = [];
+  const lines = text.trim().split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const fence = lines[i].match(/^\s*```\s*([\w+-]*)/);
+    if (fence) {
+      const body: string[] = [];
+      while (++i < lines.length && !/^\s*```/.test(lines[i])) body.push(lines[i]);
+      const pre = el("pre");
+      const code = el("code", "", body.join("\n"));
+      pre.append(code);
+      const tag = fence[1].toLowerCase();
+      const lang = monaco.languages.getLanguages().find((l) => l.id === tag || l.aliases?.some((a) => a.toLowerCase() === tag) || l.extensions?.includes(`.${tag}`));
+      if (lang) {
+        code.dataset.lang = lang.id;
+        void monaco.editor.colorizeElement(code, { theme: "locode", mimeType: lang.id });
+      }
+      out.push(pre);
+      continue;
+    }
+    if (!lines[i].trim()) continue;
+    const heading = lines[i].match(/^#{1,6}\s+(.*)/);
+    const item = lines[i].match(/^\s*(?:[-*]|(\d+)\.)\s+(.*)/);
+    if (item) {
+      const tag = item[1] ? "OL" : "UL";
+      let list = out.at(-1);
+      if (list?.tagName !== tag) {
+        out.push((list = el(tag)));
+        if (item[1]) (list as HTMLOListElement).start = Number(item[1]);
+      }
+      const li = el("li");
+      inline(li, item[2]);
+      list.append(li);
+      continue;
+    }
+    const block = el(heading ? "h4" : "p");
+    inline(block, heading ? heading[1] : lines[i]);
+    out.push(block);
+  }
+  return out;
+}
+
+function renderEntry(e: Entry) {
+  const log = $("log");
+  const stick = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+  let box = shown.get(e.id);
+  if (!box) {
+    box = el(e.kind === "tool" ? "details" : "div");
+    shown.set(e.id, box);
+    log.append(box);
+  }
+  box.className = `${e.kind} ${e.state ?? ""}`;
+  if (e.kind === "assistant") box.replaceChildren(...markdown(e.text));
+  else if (e.kind === "tool") {
+    const summary = el("summary");
+    summary.append(el("span", "mark", { running: "◦", ok: "✓", failed: "✗" }[e.state ?? "ok"]), el("span", "title", e.text));
+    box.replaceChildren(summary, ...(e.detail ? [el("pre", "", e.detail)] : []));
+    if (e.state === "failed" && !box.dataset.opened) {
+      box.dataset.opened = "1";
+      (box as HTMLDetailsElement).open = true;
+    }
+  } else {
+    box.textContent = e.text;
+    if (e.attached) {
+      const list = el("div", "chips");
+      list.append(...e.attached.map((name) => el("span", "chip", name)));
+      box.append(list);
+    }
+  }
+  if (stick || e.kind === "user") log.scrollTop = log.scrollHeight;
+}
+
+function drawStatus(s: Status) {
+  status = s;
+  $("model").textContent = s.model || "Choose a model";
+  $("model").title = s.model ? `${s.model} (click to change)` : "No model is running";
+  $<HTMLInputElement>("think").checked = s.thinking;
+  $<HTMLInputElement>("allowAll").checked = s.allowAll;
+  $("allowLabel").classList.toggle("on", s.allowAll);
+  $<HTMLButtonElement>("undo").disabled = !s.canUndo || !!s.running;
+  $<HTMLButtonElement>("new").disabled = !!s.running;
+  $("send").textContent = s.running ? "Stop" : "Send";
+  $("send").classList.toggle("primary", !s.running);
+  $("setup").hidden = !s.needsSetup || !!s.running;
+  $("live").hidden = !s.running;
+  $("context").hidden = !s.window;
+  $("context").textContent = `Context ${Math.round(s.used / 1000)}k of ${Math.round(s.window / 1000)}k · Compact`;
+  $<HTMLButtonElement>("context").disabled = $<HTMLButtonElement>("history").disabled = !!s.running;
+  settings.backup(s.backup);
+  statusAt = performance.now();
+  drawElapsed();
+  $("liveText").textContent = s.thinkingText.replace(/\s+/g, " ").slice(-260);
+  $("info").textContent = [s.index, s.autocomplete ? "autocomplete on" : "autocomplete off", s.speed ? `${s.speed.toFixed(0)} tokens/s` : "", s.backup.startsWith("Not") ? "backup failed" : ""].filter(Boolean).join("   ·   ");
+}
+
+let statusAt = 0;
+function drawElapsed() {
+  if (!status?.running) return;
+  const waiting = status.running === "approval";
+  const label = { working: "Working…", thinking: "Thinking…", approval: "Waiting for your approval" }[status.running];
+  $("liveLabel").textContent = label;
+  $("liveTime").textContent = formatDuration(status.workedMs + (waiting ? 0 : performance.now() - statusAt));
+}
+setInterval(drawElapsed, 1000);
+
+const input = $<HTMLTextAreaElement>("input");
+const history: string[] = [];
+let historyAt = 0;
+
+// ---- attachments ----
+
+const TREE_FILE = "application/x-locode-file";
+let attached: (Attachment & { id: number })[] = [];
+let attachId = 0;
+
+function drawAttached() {
+  $("attached").hidden = !attached.length;
+  $("attached").replaceChildren(
+    ...attached.map((a) => {
+      const chip = el("span", "chip");
+      if (a.image) {
+        const img = el("img") as HTMLImageElement;
+        img.src = a.image;
+        img.alt = "";
+        chip.append(img);
+      }
+      const remove = el("button", "", "×");
+      remove.setAttribute("aria-label", `Remove ${a.name}`);
+      remove.onclick = () => {
+        attached = attached.filter((x) => x !== a);
+        drawAttached();
+      };
+      chip.append(el("span", "", a.name), remove);
+      return chip;
+    }),
+  );
+}
+
+/** Shrinks pictures and converts them to JPEG, which every vision model server accepts. */
+async function readImage(file: File): Promise<string> {
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, 1536 / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+  const g = canvas.getContext("2d")!;
+  g.fillStyle = "#fff";
+  g.fillRect(0, 0, canvas.width, canvas.height);
+  g.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+  return canvas.toDataURL("image/jpeg", 0.92);
+}
+
+async function readAttachment(file: File): Promise<Attachment> {
+  if (/^image\/(png|jpeg|gif|webp|bmp)$/.test(file.type)) {
+    if (status?.model && !status.vision) throw new Error(`${status.model} cannot read images. Choose a model with vision to attach ${file.name}.`);
+    return { name: file.name, image: await readImage(file).catch(() => Promise.reject(new Error(`${file.name} could not be opened as an image.`))) };
+  }
+  if (file.size > 5_000_000) throw new Error(`${file.name} is larger than 5 MB.`);
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  try {
+    if (bytes.subarray(0, 8000).includes(0)) throw new Error();
+    return { name: file.name, text: new TextDecoder("utf-8", { fatal: true }).decode(bytes) };
+  } catch {
+    throw new Error(`${file.name} is not a text file or image, so the model cannot read it.`);
+  }
+}
+
+async function attachFiles(list: File[], failed: string[] = []) {
+  for (const file of list) {
+    try {
+      if (attached.length >= 10) throw new Error("You can attach up to 10 files.");
+      attached.push({ ...(await readAttachment(file)), id: ++attachId });
+    } catch (e) {
+      failed.push((e as Error).message);
+    }
+  }
+  drawAttached();
+  input.focus();
+  if (failed.length) toast([...new Set(failed)].join(" "));
+}
+
+async function attachFromTree(path: string) {
+  // An @mention ends at a space, so such paths are attached as a copy instead.
+  if (/[\s:]/.test(path)) return attachFiles([new File([(await call("read", path)).text], path, { type: "text/plain" })]);
+  input.value += `${input.value && !/\s$/.test(input.value) ? " " : ""}@${path} `;
+  input.focus();
+}
+
+$("attach").onclick = () => $("picker").click();
+$<HTMLInputElement>("picker").onchange = () => {
+  const list = [...$<HTMLInputElement>("picker").files!];
+  $<HTMLInputElement>("picker").value = "";
+  run(attachFiles(list));
+};
+input.onpaste = (e) => {
+  const list = [...e.clipboardData!.files];
+  // Copied text can carry a picture of itself, and then the text is what was meant.
+  if (!list.length || e.clipboardData!.types.includes("text/plain")) return;
+  e.preventDefault();
+  run(attachFiles(list));
+};
+const chatPane = $("chat");
+const carriesFile = (e: DragEvent) => e.dataTransfer!.types.includes("Files") || e.dataTransfer!.types.includes(TREE_FILE);
+chatPane.ondragover = (e) => {
+  if (!carriesFile(e)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  e.dataTransfer!.dropEffect = "copy";
+  chatPane.classList.add("drop");
+};
+chatPane.ondragleave = (e) => !chatPane.contains(e.relatedTarget as Node | null) && chatPane.classList.remove("drop");
+chatPane.ondrop = (e) => {
+  chatPane.classList.remove("drop");
+  if (!carriesFile(e)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const path = e.dataTransfer!.getData(TREE_FILE);
+  if (path) return run(attachFromTree(path));
+  const items = [...e.dataTransfer!.items].filter((i) => i.kind === "file");
+  const folders = items.filter((i) => i.webkitGetAsEntry()?.isDirectory);
+  const list = items.filter((i) => !folders.includes(i)).map((i) => i.getAsFile()!);
+  run(attachFiles(list, folders.length ? ["Folders cannot be attached. Drop the files inside instead."] : []));
+};
+// Without this, a file dropped outside the chat would try to open in place of the app.
+for (const type of ["dragover", "drop"] as const)
+  window.addEventListener(type, (e) => {
+    if (!e.dataTransfer?.types.includes("Files")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "none";
+  });
+
+async function submit() {
+  if (status?.running) return call("stop");
+  const text = input.value.trim();
+  // Shell commands do not go to the model, so attachments wait for the next message.
+  const sending = text.startsWith("!") ? [] : attached;
+  if (!text && !sending.length) return;
+  if (!root) return toast("Open a folder first.");
+  const own = text.match(/^\/(\w+)(?:\s+([\s\S]*))?$/);
+  if (own && OWN[own[1]]) {
+    input.value = "";
+    drawSuggest();
+    return OWN[own[1]].run(own[2] ?? "");
+  }
+  await Promise.all(tabs.filter((t) => t.timer).map(pushUnsaved));
+  const p = editor.getPosition();
+  const at = active && p ? { path: active.path, line: p.lineNumber, lineText: active.model.getLineContent(p.lineNumber) } : null;
+  input.value = "";
+  if (sending.length) {
+    attached = [];
+    drawAttached();
+  }
+  if (text) history.push(text);
+  historyAt = history.length;
+  drawSuggest();
+  await call("send", text, at, sending.map(({ name, text, image }) => ({ name, text, image })));
+}
+
+function rank(query: string, list: string[], limit: number): string[] {
+  const q = query.toLowerCase().replace(/\s+/g, "");
+  if (!q) return list.slice(0, limit);
+  const score = (item: string) => {
+    const t = item.toLowerCase();
+    const base = t.lastIndexOf("/") + 1;
+    const whole = t.indexOf(q, base);
+    if (whole >= 0) return 1000 - (whole - base) * 5 - (t.length - base);
+    let s = 0;
+    let last = -2;
+    for (const ch of q) {
+      const i = t.indexOf(ch, last < 0 ? 0 : last + 1);
+      if (i < 0) return -Infinity;
+      s += i === last + 1 ? 8 : 1;
+      last = i;
+    }
+    return s - t.length / 20;
+  };
+  return list
+    .map((item) => ({ item, s: score(item) }))
+    .filter((x) => x.s > -Infinity)
+    .sort((a, b) => b.s - a.s)
+    .slice(0, limit)
+    .map((x) => x.item);
+}
+
+const OWN: Record<string, { description: string; run: (rest: string) => unknown }> = {
+  compact: { description: "Summarize the conversation to free up context. Add words to say what to keep", run: (rest) => call("compact", rest) },
+  history: { description: "Open an earlier conversation", run: () => showHistory() },
+  new: { description: "Start a new conversation", run: () => call("newChat") },
+  settings: { description: "Open the settings page", run: () => settings.show() },
+};
+
+async function showHistory() {
+  if (!root) return toast("Open a folder first.");
+  const list = await call<{ id: string; title: string; updated: number; current: boolean }[]>("conversations");
+  if (!list.length) return toast("There are no saved conversations in this project yet.");
+  openPalette("Search conversations", (q) =>
+    list
+      .filter((c) => c.title.toLowerCase().includes(q.toLowerCase()))
+      .map((c) => ({ label: `${c.current ? "● " : ""}${c.title}`, detail: new Date(c.updated).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }), run: () => run(call("openConversation", c.id)) })),
+  );
+}
+
+let suggestions: string[] = [];
+let suggestAt = 0;
+function drawSuggest(keep = false) {
+  const m = input.value.slice(0, input.selectionStart).match(/(?:^|\s)@([^\s:]*)$/);
+  const slash = input.value.slice(0, input.selectionStart).match(/^\/([\w:.-]*)$/);
+  const known = slash ? new Map([...Object.entries(OWN).map(([n, o]) => [n, o.description] as const), ...settings.commands.map((c) => [c.name, c.description] as const)]) : null;
+  suggestions = known ? rank(slash![1], [...known.keys()], 9).filter((n) => n !== slash![1]).map((n) => `/${n}`) : m ? rank(m[1], files, 7).filter((f) => f !== m[1]) : [];
+  if (!keep) suggestAt = 0;
+  $("suggest").hidden = !suggestions.length;
+  $("suggest").replaceChildren(
+    ...suggestions.map((f, i) => {
+      const b = el("button", `option${i === suggestAt ? " active" : ""}`);
+      b.append(el("span", "", f));
+      if (known) b.append(el("small", "", known.get(f.slice(1))!.slice(0, 80)));
+      b.onmousedown = (e) => (e.preventDefault(), pickSuggestion(f));
+      return b;
+    }),
+  );
+}
+function pickSuggestion(f: string) {
+  const end = input.selectionStart;
+  const start = f.startsWith("/") ? 0 : input.value.slice(0, end).lastIndexOf("@");
+  input.setRangeText(f.startsWith("/") ? `${f} ` : `@${f} `, start, end, "end");
+  input.focus();
+  drawSuggest();
+}
+input.oninput = () => drawSuggest();
+input.onkeydown = (e) => {
+  if (e.isComposing) return;
+  if (suggestions.length) {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      suggestAt = (suggestAt + (e.key === "ArrowDown" ? 1 : suggestions.length - 1)) % suggestions.length;
+      return drawSuggest(true);
+    }
+    if (e.key === "Tab" || e.key === "Enter") return e.preventDefault(), pickSuggestion(suggestions[suggestAt]);
+    if (e.key === "Escape") return (suggestions = []), void ($("suggest").hidden = true);
+  }
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    if (status?.running) toast("The model is still working. Press Stop to interrupt it.");
+    else run(submit());
+  } else if (e.key === "Escape" && status?.running) run(call("stop"));
+  else if (e.key === "ArrowUp" && history.length && (!input.value || input.value === history[historyAt])) {
+    e.preventDefault();
+    historyAt = Math.max(0, historyAt - 1);
+    input.value = history[historyAt];
+  }
+};
+$("form").onsubmit = (e) => (e.preventDefault(), run(submit()));
+
+// ---- terminal ----
+
+const screens = Object.fromEntries(
+  (["shell", "run"] as const).map((id) => {
+    const term = new Terminal({ fontSize: 12, fontFamily: getComputedStyle(document.documentElement).getPropertyValue("--mono"), cursorBlink: true, scrollback: 5000, theme: { background: "#16181d", foreground: "#d7dae0", cursor: "#7aa2f7", selectionBackground: "#2b3854" } });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open($(`${id}Screen`));
+    return [id, { term, fit, live: false }];
+  }),
+) as Record<TerminalId, { term: Terminal; fit: FitAddon; live: boolean }>;
+let screen: TerminalId = "shell";
+
+function fitTerminal() {
+  if ($("terminal").hidden) return;
+  const { term, fit } = screens[screen];
+  fit.fit();
+  const other = screens[screen === "shell" ? "run" : "shell"].term;
+  if (other.cols !== term.cols || other.rows !== term.rows) other.resize(term.cols, term.rows);
+  run(call("terminalResize", term.cols, term.rows));
+}
+new ResizeObserver(fitTerminal).observe($("terminal"));
+
+function drawTerminal() {
+  $("shellScreen").hidden = screen !== "shell";
+  $("runScreen").hidden = screen !== "run";
+  $("showShell").classList.toggle("active", screen === "shell");
+  $("showRun").classList.toggle("active", screen === "run");
+  $("stopRun").hidden = !screens.run.live;
+}
+
+async function startShell() {
+  if (screens.shell.live) return;
+  screens.shell.live = true;
+  screens.shell.term.reset();
+  await call("terminalStart").catch((e) => {
+    screens.shell.live = false;
+    throw e;
+  });
+}
+
+function showTerminal(id: TerminalId) {
+  if (!root) return toast("Open a folder first.");
+  screen = id;
+  $("terminal").hidden = $("terminalSplit").hidden = false;
+  drawTerminal();
+  fitTerminal();
+  screens[id].term.focus();
+  if (id === "shell") run(startShell());
+}
+
+function hideTerminal() {
+  $("terminal").hidden = $("terminalSplit").hidden = true;
+  editor.focus();
+}
+
+for (const id of ["shell", "run"] as const) {
+  const s = screens[id];
+  s.term.onData((data) => {
+    if (s.live) run(call("terminalWrite", id, data));
+    else if (id === "shell" && data === "\r") run(startShell());
+  });
+  s.term.attachCustomKeyEventHandler((e) => {
+    if (e.ctrlKey && e.key === "`") return false;
+    // Ctrl+C copies when text is selected, as in other Windows terminals.
+    const key = e.key.toLowerCase();
+    if (mac || !e.ctrlKey || (key !== "c" && key !== "v")) return true;
+    if (key === "v") return false;
+    if (!s.term.hasSelection()) return true;
+    if (e.type === "keydown") {
+      document.execCommand("copy");
+      s.term.clearSelection();
+    }
+    return false;
+  });
+}
+
+function terminalEvent(e: TerminalEvent) {
+  const s = screens[e.id];
+  if (e.type === "terminal") return s.term.write(e.data);
+  s.live = false;
+  s.term.write(e.id === "run" ? `\r\n\x1b[90m[Finished with exit code ${e.code}]\x1b[0m\r\n` : "\r\n\x1b[90m[The shell ended. Press Enter to start a new one]\x1b[0m\r\n");
+  drawTerminal();
+}
+
+async function startRun(what: "runFile" | "runScript", name: string) {
+  const s = screens.run;
+  showTerminal("run");
+  s.term.reset();
+  s.live = true;
+  try {
+    const command = await call<string | null>(what, name);
+    if (command === null) {
+      s.live = false;
+      hideTerminal();
+    } else {
+      $("showRun").textContent = `Run: ${name.split("/").pop()}`;
+      $("showRun").hidden = false;
+      s.term.write(`\x1b[90m> ${command.replace(/[\x00-\x1f]/g, "?")}\x1b[0m\r\n`);
+    }
+  } catch (e) {
+    s.live = false;
+    hideTerminal();
+    throw e;
+  }
+  drawTerminal();
+}
+
+async function runActive() {
+  if (!active) return toast("Open the file you want to run.");
+  const t = active;
+  if (isDirty(t)) await save(t);
+  if (isDirty(t)) return;
+  if (!/(^|\/)package\.json$/.test(t.path)) return startRun("runFile", t.path);
+  let names: string[];
+  try {
+    names = Object.keys(JSON.parse(t.model.getValue()).scripts ?? {});
+  } catch {
+    return toast("This package.json is not valid JSON.");
+  }
+  if (t.path !== "package.json") return toast("Only scripts of the package.json at the top of the project can be run here.");
+  if (!names.length) return toast("This package.json has no scripts.");
+  openPalette("Run a script", (q) => rank(q, names, 60).map((n) => ({ label: n, run: () => run(startRun("runScript", n)) })));
+}
+
+function stopRun() {
+  if (!screens.run.live) return;
+  run(call("terminalStop"));
+  screens.run.live = false;
+  screens.run.term.write("\r\n\x1b[90m[Stopped]\x1b[0m\r\n");
+  drawTerminal();
+}
+
+$("run").onclick = () => run(runActive());
+$("showShell").onclick = () => showTerminal("shell");
+$("showRun").onclick = () => showTerminal("run");
+$("stopRun").onclick = stopRun;
+$("closeTerminal").onclick = hideTerminal;
+$("terminalButton").onclick = () => commands.toggleTerminal();
+$("terminalSplit").onpointerdown = (down) => {
+  const split = $("terminalSplit");
+  const start = $("terminal").offsetHeight;
+  split.setPointerCapture(down.pointerId);
+  split.classList.add("active");
+  split.onpointermove = (e) => document.documentElement.style.setProperty("--terminal", `${Math.max(90, Math.min($("center").offsetHeight - 160, start + down.clientY - e.clientY))}px`);
+  split.onpointerup = () => {
+    split.onpointermove = null;
+    split.classList.remove("active");
+  };
+};
+
+// ---- approvals ----
+
+let reviewing = 0;
+function showApproval(e: Extract<SessionEvent, { type: "approval" }>) {
+  const q = e.request;
+  reviewing = e.id;
+  $("reviewTitle").textContent = q.kind === "edit" ? `Apply this change to ${q.path}?` : q.kind === "command" ? "Run this command?" : q.kind === "browser" ? "Allow this browser action?" : `Allow ${q.tool} from the MCP server ${q.server}?`;
+  $("always").textContent = q.kind === "edit" ? "Allow all edits this session" : q.kind === "command" ? "Always allow this exact command" : q.kind === "browser" ? `Always allow on ${q.origin}` : "Allow this tool for this session";
+  $("always").title = $("always").textContent!;
+  $("diff").hidden = q.kind !== "edit";
+  $("reviewText").hidden = q.kind === "edit";
+  $<HTMLInputElement>("reason").value = "";
+  $("review").hidden = false;
+  if (q.kind === "edit") {
+    const old = diff.getModel();
+    const lang = monaco.languages.getLanguages().find((l) => l.extensions?.some((x) => q.path.endsWith(x)))?.id;
+    diff.setModel({ original: monaco.editor.createModel(q.before, lang), modified: monaco.editor.createModel(q.after, lang) });
+    old?.original.dispose();
+    old?.modified.dispose();
+  } else $("reviewText").textContent = q.kind === "command" ? q.command : q.kind === "browser" ? q.action : q.args;
+}
+const decide = (ok: boolean, always = false) => run(call("decide", reviewing, ok, always, ok ? undefined : $<HTMLInputElement>("reason").value.trim()));
+$("yes").onclick = () => decide(true);
+$("always").onclick = () => decide(true, true);
+$("no").onclick = () => decide(false);
+$("reason").onkeydown = (e) => e.key === "Enter" && decide(false);
+
+// ---- palette ----
+
+type Option = { label: string; detail?: string; run: () => void };
+let options: (q: string) => Option[] = () => [];
+let visible: Option[] = [];
+let optionAt = 0;
+const palette = $<HTMLDialogElement>("palette");
+const query = $<HTMLInputElement>("query");
+function openPalette(placeholder: string, source: typeof options) {
+  options = source;
+  query.placeholder = placeholder;
+  query.setAttribute("aria-label", placeholder);
+  query.value = "";
+  optionAt = 0;
+  if (!palette.open) palette.showModal();
+  query.focus();
+  drawPalette();
+}
+function drawPalette() {
+  visible = options(query.value);
+  $("results").replaceChildren(
+    ...visible.map((o, i) => {
+      const b = el("button", `option${i === optionAt ? " active" : ""}`);
+      b.append(el("span", "", o.label), el("small", "", o.detail ?? ""));
+      b.onclick = () => (palette.close(), o.run());
+      return b;
+    }),
+  );
+  $("results").children[optionAt]?.scrollIntoView({ block: "nearest" });
+}
+query.oninput = () => ((optionAt = 0), drawPalette());
+query.onkeydown = (e) => {
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    optionAt = Math.max(0, Math.min(visible.length - 1, optionAt + (e.key === "ArrowDown" ? 1 : -1)));
+    drawPalette();
+  } else if (e.key === "Enter") {
+    e.preventDefault();
+    const o = visible[optionAt];
+    if (o) palette.close(), o.run();
+  }
+};
+palette.onclick = (e) => e.target === palette && palette.close();
+
+async function chooseModel() {
+  if (!root) return toast("Open a folder first.");
+  const list = await call<ModelChoice[]>("models");
+  if (!list.length) return toast("No models were found. Start Ollama, or put a .gguf file in your home folder.");
+  openPalette("Choose a model", (q) =>
+    list.filter((m) => m.label.toLowerCase().includes(q.toLowerCase())).map((m) => ({ label: `${m.active ? "● " : ""}${m.label}`, detail: m.detail, run: () => run(call("useModel", m.id)) })),
+  );
+}
+
+// ---- commands and events ----
+
+const settings = createSettings({
+  call,
+  toast,
+  pick: (title, list) => openPalette(title, (q) => list.filter((o) => `${o.label} ${o.detail}`.toLowerCase().includes(q.toLowerCase()))),
+  opened: () => palette.close(),
+});
+
+const commands: Record<string, () => void> = {
+  settings: () => (root ? settings.show() : toast("Open a folder first.")),
+  history: () => run(showHistory()),
+  compact: () => run(call("compact")),
+  save: () => run(save(active)),
+  closeTab: () => closeTab(active),
+  quickOpen: () => openPalette("Go to file", (q) => rank(q, files, 60).map((f) => ({ label: f, run: () => run(openFile(f)) }))),
+  newFile: () => startCreate("file"),
+  newFolder: () => startCreate("folder"),
+  toggleTree: () => ($("tree").hidden = !$("tree").hidden),
+  runFile: () => run(runActive()),
+  stopRun,
+  toggleTerminal: () => ($("terminal").hidden ? showTerminal(screen) : hideTerminal()),
+  swapSides: () => {
+    localStorage.setItem("chatSide", localStorage.getItem("chatSide") === "left" ? "right" : "left");
+    placePanels();
+  },
+  focusChat: () => (document.activeElement === input ? editor.focus() : input.focus()),
+  askSelection: () => {
+    const s = editor.getSelection();
+    if (!active || !s) return;
+    input.value += `${input.value && !input.value.endsWith(" ") ? " " : ""}@${active.path}:${s.startLineNumber}-${s.endLineNumber} `;
+    input.focus();
+  },
+  newChat: () => run(call("newChat")),
+  undoTurn: () => run(call("undoTurn")),
+  stop: () => run(call("stop")),
+};
+function placePanels() {
+  const chatLeft = localStorage.getItem("chatSide") === "left";
+  const [tree, chat, center] = [$("tree"), $("chat"), $("center")];
+  const split = (name: string) => document.querySelector<HTMLElement>(`.split[data-for="${name}"]`)!;
+  const scroll = [$("files").scrollTop, $("log").scrollTop];
+  const [left, right] = chatLeft ? [chat, tree] : [tree, chat];
+  center.before(left, split(left.id));
+  center.after(split(right.id), right);
+  document.body.classList.toggle("chat-left", chatLeft);
+  $("swap").title = chatLeft ? "Move chat to the right and files to the left" : "Move chat to the left and files to the right";
+  $("swap").setAttribute("aria-label", $("swap").title);
+  [$("files").scrollTop, $("log").scrollTop] = scroll;
+}
+placePanels();
+bridge.onCommand((id) => commands[id]?.());
+
+$("folder").onclick = $("open").onclick = () => run(call("chooseFolder"));
+$("model").onclick = () => run(chooseModel());
+$("think").onchange = () => run(call("thinking", $<HTMLInputElement>("think").checked));
+$("swap").onclick = commands.swapSides;
+$("newFile").onclick = commands.newFile;
+$("newFolder").onclick = commands.newFolder;
+$("allowAll").onchange = () => run(call("allowAll", $<HTMLInputElement>("allowAll").checked));
+$("openSettings").onclick = commands.settings;
+$("history").onclick = commands.history;
+$("context").onclick = commands.compact;
+$("undo").onclick = commands.undoTurn;
+$("new").onclick = commands.newChat;
+$("install").onclick = () => run(call("setup"));
+
+bridge.onEvent((e: SessionEvent | TerminalEvent | { type: "opened"; root: string }) => {
+  switch (e.type) {
+    case "opened": {
+      for (const t of tabs) {
+        clearTimeout(t.timer);
+        t.model.dispose();
+      }
+      tabs = [];
+      root = e.root;
+      files = [];
+      emptyFolders = [];
+      expanded.clear();
+      selected = null;
+      creating = null;
+      for (const s of Object.values(screens)) {
+        s.live = false;
+        s.term.reset();
+      }
+      screen = "shell";
+      $("showRun").hidden = true;
+      drawTerminal();
+      if (!$("terminal").hidden) run(startShell());
+      attached = [];
+      drawAttached();
+      $<HTMLButtonElement>("newFile").disabled = $<HTMLButtonElement>("newFolder").disabled = false;
+      $("review").hidden = true;
+      settings.hide();
+      $("folder").textContent = root.split(/[\\/]/).pop()!;
+      $("folder").title = `${root} (click to open another folder)`;
+      $("open").hidden = true;
+      active = null;
+      return activate(null);
+    }
+    case "entries":
+      shown.clear();
+      $("log").replaceChildren();
+      return e.entries.forEach(renderEntry);
+    case "entry":
+      return renderEntry(e.entry);
+    case "status":
+      return drawStatus(e.status);
+    case "files":
+      files = e.files;
+      emptyFolders = e.emptyFolders;
+      return drawTree();
+    case "extensions":
+      return settings.update(e.extensions);
+    case "disk":
+      return run(syncFromDisk());
+    case "written": {
+      const t = tabs.find((x) => x.path === e.path);
+      if (!t) return;
+      if (e.text === null) return closeTab(t, true);
+      replaceText(t, e.text);
+      drawTabs();
+      return run(call("read", t.path).then((f) => (t.mtime = f.mtime)));
+    }
+    case "terminal":
+    case "terminalExit":
+      return terminalEvent(e);
+    case "approval":
+      return showApproval(e);
+    case "approvalDone":
+      $("review").hidden = true;
+  }
+});
+
+for (const [keys, what] of [["O", "Open a folder"], ["P", "Go to a file"], ["L", "Chat with the model"], ["S", "Save"], ["B", "Show or hide files"], ["F5", "Run the open file"], ["Ctrl+`", "Terminal"]])
+  $("shortcuts").append(el("dt", "", keys.length > 1 ? keys : mac ? `⌘${keys}` : `Ctrl+${keys}`), el("dd", "", what));
+$("version").textContent = `Version ${__VERSION__}`;
+$("release").textContent = `v${__VERSION__}`;
+$("model").textContent = "Choose a model";
+$("folder").textContent = "Open folder";
+
+for (const split of document.querySelectorAll<HTMLElement>(".split[data-for]")) {
+  split.onpointerdown = (down) => {
+    const name = split.dataset.for!;
+    const start = $(name).offsetWidth;
+    split.setPointerCapture(down.pointerId);
+    split.classList.add("active");
+    split.onpointermove = (e) => {
+      const d = (e.clientX - down.clientX) * ((name === "chat") === document.body.classList.contains("chat-left") ? 1 : -1);
+      document.documentElement.style.setProperty(`--${name}`, `${Math.max(name === "tree" ? 140 : 300, Math.min(innerWidth * 0.6, start + d))}px`);
+    };
+    split.onpointerup = () => {
+      split.onpointermove = null;
+      split.classList.remove("active");
+    };
+  };
+}
