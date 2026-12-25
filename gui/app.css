@@ -166,3 +166,6 @@ main { flex: 1; display: flex; min-height: 0; }
 .grid input[type="checkbox"] { justify-self: start; margin-top: 9px; }
 .option small { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 #suggest .option span { flex: 0 0 auto; max-width: 100%; }
+#settings select { font: inherit; color: var(--text); background: var(--raised); border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; min-width: 240px; }
+.stack { display: flex; flex-direction: column; gap: 10px; }
+.stack label { display: flex; flex-direction: column; gap: 4px; color: var(--muted); }

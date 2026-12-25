@@ -37,9 +37,11 @@ export type Status = {
   canUndo: boolean;
   /** When the last copy went to the backup folder, or what went wrong. */
   backup: string;
+  /** Name of the user's instructions in use. */
+  prompt: string;
 };
 export type Extensions = { commands: { name: string; description: string }[]; servers: ServerInfo[]; plugins: { name: string; description: string; version: string; enabled: boolean; summary: string; problem: string }[] };
-export type SettingsView = Pick<Config, "contextLimit" | "maxSteps" | "autoCompact" | "autocomplete" | "backupDir" | "chatUrls" | "modelDirs"> & { googleDrive: string[]; conversationsDir: string };
+export type SettingsView = Pick<Config, "contextLimit" | "maxSteps" | "autoCompact" | "autocomplete" | "backupDir" | "chatUrls" | "modelDirs" | "prompts" | "activePrompt"> & { googleDrive: string[]; conversationsDir: string };
 export type SessionEvent =
   | { type: "entry"; entry: Entry }
   | { type: "entries"; entries: Entry[] }
@@ -169,9 +171,14 @@ export class Session {
           window: a?.window ?? 0,
           canUndo: this.checkpoints.length > 0,
           backup: this.backupState,
+          prompt: this.prompt()?.name ?? "",
         },
       });
     }, 50);
+  }
+
+  private prompt() {
+    return this.cfg.prompts.find((p) => p.name === this.cfg.activePrompt);
   }
 
   private begin(): AbortController {
@@ -331,8 +338,8 @@ export class Session {
   // ---- settings ----
 
   settings(): SettingsView {
-    const { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs } = this.cfg;
-    return { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, googleDrive: googleDriveFolders(), conversationsDir: join(this.root, ".locode", "conversations") };
+    const { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt } = this.cfg;
+    return { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, googleDrive: googleDriveFolders(), conversationsDir: join(this.root, ".locode", "conversations") };
   }
 
   async changeSettings(patch: Record<string, unknown>) {
@@ -353,6 +360,13 @@ export class Session {
     if ("autocomplete" in patch) next.autocomplete = patch.autocomplete === true;
     if ("chatUrls" in patch) next.chatUrls = urls(patch.chatUrls);
     if ("modelDirs" in patch) next.modelDirs = (patch.modelDirs as unknown[]).map(String);
+    if ("prompts" in patch) {
+      next.prompts = (patch.prompts as any[]).map((p) => ({ name: String(p.name).trim(), text: String(p.text) }));
+      if (next.prompts.some((p) => !p.name)) throw new Error("Give the instructions a name.");
+      if (new Set(next.prompts.map((p) => p.name)).size < next.prompts.length) throw new Error("There are already instructions with this name.");
+      if (next.prompts.some((p) => p.text.length > 12_000)) throw new Error("Keep instructions under 12,000 characters, because they take up context in every request.");
+    }
+    if ("activePrompt" in patch) next.activePrompt = String(patch.activePrompt);
     if ("backupDir" in patch) {
       next.backupDir = String(patch.backupDir);
       if (next.backupDir && !existsSync(next.backupDir)) throw new Error("This folder does not exist.");
@@ -503,7 +517,9 @@ export class Session {
       ...this.hub.specs(),
       ...(skills.length ? [{ name: "use_skill", description: "Open a skill, which holds instructions for a kind of task. Set file to read another file of the skill.", parameters: { type: "object", properties: { name: { type: "string", enum: skills.map((s) => s.name) }, file: { type: "string" } }, required: ["name"] } }] : []),
     ];
-    agent.setInstructions(skills.length ? `Skills you can open with use_skill. Open one before starting a task it covers:\n${skills.map((s) => `- ${s.name}: ${s.description}`).join("\n")}` : "");
+    const own = this.prompt()?.text.trim();
+    const about = skills.length ? `Skills you can open with use_skill. Open one before starting a task it covers:\n${skills.map((s) => `- ${s.name}: ${s.description}`).join("\n")}` : "";
+    agent.setInstructions([own && `Instructions from the user, which apply to everything you do here:\n${own}`, about].filter(Boolean).join("\n\n"));
   }
 
   private external(name: string, args: Record<string, any>, signal: AbortSignal): Promise<string> | null {

@@ -12,6 +12,7 @@ A desktop code editor for AI models that run on your own computer, through [llam
 - **Attach files** by dragging them into the chat, pasting an image, or typing `@` and a file name. Images need a model with vision.
 - **Saved conversations.** Every chat is kept in the project's `.locode` folder and can be reopened from **History**. Git ignores that folder. You can also copy chats to a backup folder, such as one Google Drive for desktop keeps in sync, and restore them from there.
 - **Compact.** `/compact` replaces a long conversation with a summary and your own messages, and happens automatically when the context is nearly full.
+- **Your own instructions.** Keep several sets of instructions for the model and switch between them with `/prompt`. They are sent with every request.
 - **MCP servers and plugins.** Add MCP servers by command or web address, and use the commands, skills and MCP servers of Claude Code plugins. Plugin hooks and agents are not supported, and neither are MCP servers that need a browser sign-in.
 - **Terminal and Run button** for the open file or a `package.json` script.
 - **Code search** by keyword, and by meaning when the small search model is installed.

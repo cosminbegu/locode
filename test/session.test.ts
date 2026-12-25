@@ -40,7 +40,7 @@ async function open(root: string, vision: boolean, kind: "llama" | "ollama" = "l
   const events: SessionEvent[] = [];
   const s = new Session(
     root,
-    { chatUrls: [url], fimUrl: nowhere, embedUrl: nowhere, modelDirs: [], contextLimit: 8192, thinking: true, autocomplete: false, startHelpers: false, headlessBrowser: true, maxSteps: 5, autoCompact: true, backupDir: "", mcpServers: {}, disabledMcp: [], disabledPlugins: [], ...extra },
+    { chatUrls: [url], fimUrl: nowhere, embedUrl: nowhere, modelDirs: [], contextLimit: 8192, thinking: true, autocomplete: false, startHelpers: false, headlessBrowser: true, maxSteps: 5, autoCompact: true, backupDir: "", mcpServers: {}, disabledMcp: [], disabledPlugins: [], prompts: [], activePrompt: "", ...extra },
     (e) => events.push(e),
   );
   after(() => (s.close(), server.close()));
@@ -216,4 +216,20 @@ test("MCP servers from a project stay off until allowed, and again after they ch
   assert.equal(state(), "off");
   s.switchServer("project:x", true);
   await until(() => state() === "failed");
+});
+
+test("chosen instructions are sent with every request, survive compacting, and can be switched off", async () => {
+  const { s, ask, requests } = await open(project(), false);
+  const system = () => requests.at(-1).messages[0].content;
+  await s.changeSettings({ prompts: [{ name: "Pirate", text: "Talk like a pirate." }], activePrompt: "Pirate" });
+  await ask("hi", []);
+  assert.match(system(), /You are a coding assistant[\s\S]*Talk like a pirate\./);
+  await s.compact();
+  await ask("hi again", []);
+  assert.match(system(), /pirate/);
+  await s.changeSettings({ activePrompt: "" });
+  await ask("bye", []);
+  assert.doesNotMatch(system(), /pirate/);
+  await assert.rejects(s.changeSettings({ prompts: [{ name: " ", text: "" }] }), /a name/);
+  await assert.rejects(s.changeSettings({ prompts: [{ name: "a", text: "" }, { name: "a", text: "" }] }), /already/);
 });

@@ -51,6 +51,43 @@ export function createSettings({ call, toast, pick, opened }: Tools) {
     };
   for (const [id, key] of [["setCompact", "autoCompact"], ["setComplete", "autocomplete"]] as const) $(id).onchange = () => attempt(() => call("changeSettings", { [key]: $<HTMLInputElement>(id).checked }));
 
+  const change = (patch: Partial<SettingsView>) => attempt(() => call("changeSettings", patch).then(() => refresh(true)));
+  const current = () => view?.prompts.find((p) => p.name === view!.activePrompt);
+  function drawPrompts() {
+    const names = ["", ...view!.prompts.map((p) => p.name)];
+    $("promptPick").replaceChildren(
+      ...names.map((n) => {
+        const o = el("option", "", n || "None") as HTMLOptionElement;
+        o.value = n;
+        return o;
+      }),
+    );
+    const now = current();
+    $<HTMLSelectElement>("promptPick").value = now?.name ?? "";
+    $("promptEdit").hidden = !now;
+    $<HTMLButtonElement>("promptDelete").disabled = !now;
+    if (!now) return;
+    $<HTMLInputElement>("promptName").value = now.name;
+    $<HTMLTextAreaElement>("promptText").value = now.text;
+  }
+  $("promptPick").onchange = () => change({ activePrompt: $<HTMLSelectElement>("promptPick").value });
+  $("promptNew").onclick = () => {
+    let name = "My instructions";
+    for (let i = 2; view!.prompts.some((p) => p.name === name); i++) name = `My instructions ${i}`;
+    change({ prompts: [...view!.prompts, { name, text: "" }], activePrompt: name });
+  };
+  $("promptDelete").onclick = () => {
+    const now = current();
+    if (now && confirm(`Delete the instructions "${now.name}"?`)) change({ prompts: view!.prompts.filter((p) => p !== now), activePrompt: "" });
+  };
+  // Reads both fields, so moving from one to the other never drops an edit.
+  $("promptName").onchange = $("promptText").onchange = () => {
+    const now = current();
+    if (!now) return;
+    const next = { name: $<HTMLInputElement>("promptName").value.trim(), text: $<HTMLTextAreaElement>("promptText").value };
+    change({ prompts: view!.prompts.map((p) => (p === now ? next : p)), activePrompt: next.name });
+  };
+
   async function refresh(rejected = false) {
     if ($("settings").hidden) return;
     const [settings, chats] = await Promise.all([call<SettingsView>("settings"), call<any[]>("conversations")]);
@@ -58,6 +95,7 @@ export function createSettings({ call, toast, pick, opened }: Tools) {
     for (const f of FIELDS) if (rejected || document.activeElement !== $(f.id)) $<HTMLInputElement>(f.id).value = f.list ? (view[f.key] as string[]).join("\n") : String(view[f.key]);
     $<HTMLInputElement>("setCompact").checked = view.autoCompact;
     $<HTMLInputElement>("setComplete").checked = view.autocomplete;
+    if (rejected || !$("promptEdit").contains(document.activeElement)) drawPrompts();
     drawBackup();
     $("chatFolder").textContent = view.conversationsDir;
     $("chatList").replaceChildren(
@@ -180,12 +218,12 @@ export function createSettings({ call, toast, pick, opened }: Tools) {
   };
   $("pluginFolder").onclick = () => attempt(async () => choosePlugin((await call<string>("choosePluginFolder")) ?? ""));
 
-  function show() {
+  function show(at = "closeSettings") {
     opened();
     $("settings").hidden = false;
     drawExtensions();
-    attempt(() => refresh());
-    $("closeSettings").focus();
+    attempt(() => refresh().then(() => $(at).scrollIntoView({ block: "center" })));
+    $(at).focus();
   }
   function hide() {
     $("settings").hidden = true;

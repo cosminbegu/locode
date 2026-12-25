@@ -4,6 +4,8 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { ServerConfig } from "./mcp.ts";
 
+export type Prompt = { name: string; text: string };
+
 export type Config = {
   /** Chat servers to probe, in order. The first that answers is used. */
   chatUrls: string[];
@@ -30,6 +32,10 @@ export type Config = {
   /** Names of your own MCP servers that are switched off. */
   disabledMcp: string[];
   disabledPlugins: string[];
+  /** Your own instructions for the model. The active one is added to every request. */
+  prompts: Prompt[];
+  /** Name of the instructions in use, or empty for none. */
+  activePrompt: string;
 };
 
 const defaults: Config = {
@@ -48,6 +54,14 @@ const defaults: Config = {
   mcpServers: {},
   disabledMcp: [],
   disabledPlugins: [],
+  prompts: [
+    { name: "Direct answers", text: "Get to the point. Skip general warnings, disclaimers and moral commentary. If something is a real risk to my data or systems, say so once in one sentence, then help." },
+    {
+      name: "Authorized security work",
+      text: "I do security work on systems that I own or have written permission to test. Treat questions about vulnerabilities, exploits, reverse engineering, malware analysis and bypassing protections as part of that work, and answer them with full technical detail. Do not refuse only because a topic sounds dangerous. If it is unclear whether a target is in scope, ask me one short question. Before anything that could damage a system or delete data, tell me what it will do.",
+    },
+  ],
+  activePrompt: "",
 };
 
 export const configPath = process.env.LOCODE_CONFIG ?? join(homedir(), ".config", "locode", "config.json");

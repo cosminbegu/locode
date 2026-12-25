@@ -441,7 +441,7 @@ function drawStatus(s: Status) {
   statusAt = performance.now();
   drawElapsed();
   $("liveText").textContent = s.thinkingText.replace(/\s+/g, " ").slice(-260);
-  $("info").textContent = [s.index, s.autocomplete ? "autocomplete on" : "autocomplete off", s.speed ? `${s.speed.toFixed(0)} tokens/s` : "", s.backup.startsWith("Not") ? "backup failed" : ""].filter(Boolean).join("   ·   ");
+  $("info").textContent = [s.index, s.autocomplete ? "autocomplete on" : "autocomplete off", s.speed ? `${s.speed.toFixed(0)} tokens/s` : "", s.backup.startsWith("Not") ? "backup failed" : "", s.prompt ? `instructions: ${s.prompt}` : ""].filter(Boolean).join("   ·   ");
 }
 
 let statusAt = 0;
@@ -638,8 +638,20 @@ const OWN: Record<string, { description: string; run: (rest: string) => unknown 
   compact: { description: "Summarize the conversation to free up context. Add words to say what to keep", run: (rest) => call("compact", rest) },
   history: { description: "Open an earlier conversation", run: () => showHistory() },
   new: { description: "Start a new conversation", run: () => call("newChat") },
+  prompt: { description: "Choose which instructions the model follows", run: () => choosePrompt() },
   settings: { description: "Open the settings page", run: () => settings.show() },
 };
+
+async function choosePrompt() {
+  const { prompts, activePrompt } = await call<{ prompts: { name: string; text: string }[]; activePrompt: string }>("settings");
+  const all = [{ name: "", text: "Use the model without extra instructions" }, ...prompts];
+  openPalette("Choose instructions for the model", (q) => [
+    ...all
+      .filter((p) => (p.name || "None").toLowerCase().includes(q.toLowerCase()))
+      .map((p) => ({ label: `${p.name === activePrompt ? "● " : ""}${p.name || "None"}`, detail: p.text.slice(0, 70), run: () => run(call("changeSettings", { activePrompt: p.name })) })),
+    { label: "Edit instructions…", run: () => settings.show("promptPick") },
+  ]);
+}
 
 async function showHistory() {
   if (!root) return toast("Open a folder first.");

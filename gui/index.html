@@ -105,6 +105,18 @@
         <p><strong id="backupWhere"></strong> <span id="backupState" class="hint"></span></p>
         <div id="backupActions" class="actions"></div>
         <p id="driveHint" class="hint">Google Drive was not found on this computer. Install Google Drive for desktop from google.com/drive/download and sign in. A Use Google Drive button then appears here.</p>
+        <h2>Instructions</h2>
+        <p>Tell the model how to work: your role, your rules, the tone you want. The selected instructions are sent with every request in all projects. For rules that belong to one project, add an AGENTS.md file to it instead.</p>
+        <div class="actions">
+          <select id="promptPick" aria-label="Instructions in use"></select>
+          <button id="promptNew" type="button">New</button>
+          <button id="promptDelete" type="button">Delete</button>
+        </div>
+        <div id="promptEdit" class="stack">
+          <label>Name <input id="promptName" maxlength="60" /></label>
+          <label>Instructions <textarea id="promptText" rows="8"></textarea></label>
+          <p class="hint">These guide the model but do not change what it was trained to do. How freely it answers depends on the model you load.</p>
+        </div>
         <h2>MCP servers</h2>
         <p>MCP servers give the model extra tools, such as access to a database or another app. A server you add runs with your account's permissions, so only add ones you trust.</p>
         <div id="serverList" class="list"></div>
