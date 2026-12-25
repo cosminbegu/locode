@@ -193,13 +193,13 @@ test("MCP servers: tools are offered, run after approval, and get only their own
   let n = 0;
   const { s, ask, requests } = await open(project(), false, "llama", { mcpServers: { math: config } }, () =>
     n < 3 ? { tool_calls: [{ index: 0, id: `c${n}`, function: { name: calls[n][0], arguments: calls[n++][1] } }] } : { content: "done" });
-  await until(() => s.extensions().servers[0].state === "ready");
+  await until(() => s.extensions().servers.find((x) => x.id !== "chrome")?.state === "ready");
   s.setAllowAll(true);
   await ask("go", []);
   assert.ok(requests[0].tools.some((t: any) => t.function.name === "mcp__math__add"));
   assert.deepEqual(requests.at(-1).messages.filter((m: any) => m.role === "tool").map((m: any) => m.content), ["42", "abc undefined", "Error: it broke"]);
   s.removeServer("you:math");
-  assert.equal(s.extensions().servers.length, 0);
+  assert.equal(s.extensions().servers.length, 1);
 });
 
 test("MCP servers from a project stay off until allowed, and again after they change", async () => {
@@ -207,7 +207,7 @@ test("MCP servers from a project stay off until allowed, and again after they ch
   const write = (arg: string) => writeFileSync(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { x: { command: process.execPath, args: ["-e", arg] } } }));
   write("setTimeout(()=>{},9999)");
   const { s } = await open(root, false);
-  const state = () => s.extensions().servers[0].state;
+  const state = () => s.extensions().servers.find((x) => x.id !== "chrome")?.state;
   assert.equal(state(), "off");
   s.switchServer("project:x", true);
   assert.equal(state(), "starting");

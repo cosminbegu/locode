@@ -167,8 +167,8 @@ test("finds the systems a command names", () => {
   assert.deepEqual(outsideScope("curl evil.io", parseScope("only a note")), []);
 });
 
-test("leaving the scope asks even with Allow all, and pages open by themselves otherwise", async () => {
-  const { s, events, requests } = await open([call("run_command", { command: "echo curl https://evil.io" }), { content: "ok" }], {}, project(), (e, s) => {
+test("leaving the scope asks, or is refused when nobody is there, and pages open by themselves otherwise", async () => {
+  const { s, events, requests } = await open([call("run_command", { command: "echo curl https://evil.io" }), { content: "ok" }], { browserAuto: "open" }, project(), (e, s) => {
     if (e.type === "approval") setTimeout(() => s.decide(e.id, false, false, "not that one"));
   });
   const ask = (r: object) => (s as any).approve(r) as Promise<{ ok: boolean; reason?: string }>;
@@ -179,13 +179,17 @@ test("leaving the scope asks even with Allow all, and pages open by themselves o
   assert.equal((await ask({ ...page, opens: false })).ok, true);
   await assert.rejects(s.changeSettings({ browserAuto: "x" }), /not available/);
   s.changeProject({ scope: "good.io\nAsk first" });
-  s.setAllowAll(true);
   assert.equal((await ask(page)).ok, false);
   await s.send("go", null);
   assert.deepEqual(events.filter((e) => e.type === "approval").at(-1)!.outside, ["evil.io"]);
   assert.match(requests[0].messages[0].content, /authorized to test and connect to these systems: good\.io/);
   assert.match(requests[1].messages.at(-1).content, /not that one/);
   await s.changeSettings({ browserAuto: "open" });
+  s.setAllowAll(true);
+  const asked = events.filter((e) => e.type === "approval").length;
+  assert.match((await ask(page)).reason!, /evil\.io is not in the scope/);
+  assert.equal((await ask({ ...page, origin: "https://good.io", code: "fetch('https://evil.io/x')" })).ok, false);
+  assert.equal(events.filter((e) => e.type === "approval").length, asked);
 });
 
 test("a failing check goes back to the model until it is fixed", async () => {
@@ -231,13 +235,13 @@ test("a plan is shown first, can be changed, and nothing happens before approval
     {},
     root,
     (e, s) => {
+      if (e.type === "approval" && e.request.kind !== "plan") setTimeout(() => s.decide(e.id, true, false));
       if (e.type !== "approval" || e.request.kind !== "plan") return;
       const [ok, why] = answers[plans.push(e.request.text) - 1];
       setTimeout(() => s.decide(e.id, ok, false, why));
     },
   );
   s.setPlanFirst(true);
-  s.setAllowAll(true);
   await s.send("write a file", null);
   assert.ok(!existsSync(join(root, "early.txt")) && existsSync(join(root, "b.txt")));
   assert.equal(plans.length, 2);

@@ -11,7 +11,7 @@ import { type CodeIndex, isBinary, listFiles } from "./search.ts";
 export type Approval =
   | { kind: "edit"; path: string; before: string; after: string }
   | { kind: "command"; command: string; /** Asked instead of the usual question. */ why?: string }
-  | { kind: "browser"; action: string; origin: string; /** Only looks at a page, without clicking or typing. */ opens: boolean }
+  | { kind: "browser"; action: string; origin: string; /** Only looks at a page, without clicking or typing. */ opens: boolean; /** Code that may contact other systems. */ code?: string }
   | { kind: "plan"; text: string }
   | { kind: "mcp"; server: string; tool: string; args: string };
 

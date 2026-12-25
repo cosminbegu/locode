@@ -13,6 +13,7 @@ import { resolveInside } from "../src/tools.ts";
 import { parseServers, splitCommand } from "../src/mcp.ts";
 import { runCommand } from "../src/run.ts";
 import { Session, type Status } from "../src/session.ts";
+import { runTask } from "../src/unattended.ts";
 import { Panes } from "./browser.ts";
 import { type TerminalId, Terminals } from "./terminal.ts";
 
@@ -342,7 +343,19 @@ async function createWindow() {
   if (dir && existsSync(dir)) openFolder(dir);
 }
 
-if (!app.requestSingleInstanceLock()) app.quit();
+const taskAt = process.argv.indexOf("--run");
+if (taskAt > 0) {
+  // One task without a window, for schedules and scripts: locode --run "task" folder
+  app.dock?.hide();
+  void app.whenReady().then(async () => {
+    const [task, folder] = process.argv.slice(taskAt + 1);
+    const dir = resolve(folder ?? ".");
+    let code = 1;
+    if (!task?.trim() || !existsSync(dir)) console.error('Usage: locode --run "task" folder');
+    else code = await runTask(realpathSync(dir), task, (l) => console.log(l), (stop) => process.on("SIGINT", stop).on("SIGTERM", stop)).catch((e) => (console.error((e as Error).message), 1));
+    app.exit(code);
+  });
+} else if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on("second-instance", () => {
     if (win?.isMinimized()) win.restore();

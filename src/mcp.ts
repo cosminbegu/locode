@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
@@ -8,7 +9,7 @@ import type { ToolSpec } from "./llm.ts";
 
 /** The same shape Claude and other apps use under "mcpServers". */
 export type ServerConfig = { type?: string; command?: string; args?: string[]; env?: Record<string, string>; cwd?: string; url?: string; headers?: Record<string, string> };
-export type ServerEntry = { id: string; name: string; source: string; config: ServerConfig; enabled: boolean; vars?: Record<string, string>; cwd: string };
+export type ServerEntry = { id: string; name: string; source: string; config: ServerConfig; enabled: boolean; vars?: Record<string, string>; cwd: string; /** The one that comes with locode: short descriptions, and it closes its browser before it ends. */ builtin?: boolean };
 export type ServerInfo = { id: string; name: string; source: string; target: string; enabled: boolean; state: "off" | "starting" | "ready" | "failed"; error: string; tools: string[]; tokens: number };
 
 type Live = { entry: ServerEntry; key: string; state: ServerInfo["state"]; error: string; client: Client | null; pid: number | null; tools: { spec: ToolSpec; name: string }[] };
@@ -35,6 +36,30 @@ function expand(value: string, vars: Record<string, string | undefined>): string
     if (v === undefined) throw new Error(`The environment variable ${name} is not set.`);
     return v;
   });
+}
+
+/** Long manuals fill the context of a small model, so only the first paragraph and the plain types are kept. */
+function brief(name: string, about: string, parameters: Record<string, any>): ToolSpec {
+  const properties = Object.fromEntries(
+    Object.entries<any>(parameters.properties ?? {}).map(([k, p]) => {
+      const { default: usual, title: _, anyOf, ...rest } = p;
+      const kinds = anyOf?.filter((x: any) => x.type !== "null");
+      return [k, { ...(kinds?.length === 1 ? kinds[0] : kinds ? { anyOf: kinds } : rest), ...(usual === undefined || usual === null ? {} : { default: usual }) }];
+    }),
+  );
+  return { name, description: about.trim().split(/\n\s*\n/)[0].replace(/\s+/g, " ").slice(0, 240), parameters: { type: "object", properties, required: parameters.required ?? [] } };
+}
+
+/** Ends a program and what it started. */
+function endAll(pid: number) {
+  try {
+    if (process.platform === "win32") return void execFileSync("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+    let children: number[] = [];
+    try {
+      children = execFileSync("pgrep", ["-P", String(pid)], { encoding: "utf8" }).trim().split("\n").map(Number).filter(Boolean);
+    } catch {}
+    for (const p of [pid, ...children]) process.kill(p, "SIGKILL");
+  } catch {}
 }
 
 export class McpHub {
@@ -73,6 +98,14 @@ export class McpHub {
     this.changed();
   }
 
+  /** For a server that no longer answers. */
+  async revive(id: string) {
+    const pid = this.live.get(id)?.pid;
+    if (pid) endAll(pid);
+    this.restart(id);
+    for (let i = 0; i < 300 && this.live.get(id)?.state === "starting"; i++) await new Promise((r) => setTimeout(r, 100));
+  }
+
   private begin(entry: ServerEntry, key: string) {
     const l: Live = { entry, key, state: entry.enabled ? "starting" : "off", error: "", client: null, pid: null, tools: [] };
     this.live.set(entry.id, l);
@@ -85,7 +118,8 @@ export class McpHub {
     l.tools = [];
     l.state = "off";
     void client?.close().catch(() => {});
-    if (pid)
+    // Ending its input lets it close Chrome first. Stopping it at once would leave Chrome behind.
+    if (pid && !l.entry.builtin)
       try {
         process.kill(pid);
       } catch {}
@@ -150,7 +184,7 @@ export class McpHub {
       const page = await client.listTools(cursor ? { cursor } : undefined, { timeout: 30_000 });
       for (const t of page.tools) {
         const { $schema: _, ...parameters } = t.inputSchema as Record<string, any>;
-        found.push({ name: t.name, spec: { name: this.toolName(l, t.name), description: (t.description ?? "").slice(0, 1000), parameters: { properties: {}, ...parameters } } });
+        found.push({ name: t.name, spec: l.entry.builtin ? brief(this.toolName(l, t.name), t.description ?? "", parameters) : { name: this.toolName(l, t.name), description: (t.description ?? "").slice(0, 1000), parameters: { properties: {}, ...parameters } } });
       }
       cursor = page.nextCursor;
     } while (cursor && found.length < 500);
@@ -166,6 +200,11 @@ export class McpHub {
 
   specs(): ToolSpec[] {
     return [...this.live.values()].flatMap((l) => l.tools.map((t) => t.spec));
+  }
+
+  /** The full name of a tool, as the model calls it. */
+  named(id: string, tool: string): string {
+    return this.live.get(id)?.tools.find((t) => t.name === tool)?.spec.name ?? "";
   }
 
   find(specName: string): { server: string; tool: string; id: string } | null {

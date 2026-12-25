@@ -7,7 +7,7 @@ A desktop code editor made for AI models that run on your own computer, through 
 ## What it does
 
 - **Autocomplete** from a small dedicated model, separate from the chat model.
-- **Chat that can work on your project.** The model can read, search and edit files, run commands and use the built-in browser. It asks before it changes files or runs commands. Choose **Allow all commands in this project** in the question to stop it asking about commands, or turn on **Allow all** for everything.
+- **Chat that can work on your project.** The model can read, search and edit files, run commands and use the built-in browser. It asks before it changes files or runs commands. Choose **Allow all commands in this project** in the question to stop it asking about commands, or turn on **Unattended** for everything.
 - **Undo** reverts the file edits from the last request.
 - **Attach files** by dragging them into the chat, pasting an image, or typing `@` and a file name. Images need a model with vision.
 - **Saved conversations.** Every chat is kept in the project's `.locode` folder and can be reopened from **History**. Git ignores that folder. You can also copy chats to a backup folder, such as one Google Drive for desktop keeps in sync, and restore them from there.
@@ -16,6 +16,8 @@ A desktop code editor made for AI models that run on your own computer, through 
 - **Plan first.** Tick **Plan** and the model shows its steps, which you can edit, before it changes anything.
 - **Automatic checks.** After the model changes files, locode runs your project's check and sends any errors back to it.
 - **For security work.** List the systems you may test, limit what commands can do (macOS), switch everything online off with one button, and export a report of what was done.
+- **Works on its own.** With **Unattended** on, the model plans, edits, runs commands and uses the browser until the task is done, without asking. Systems outside the scope you set for the project are refused. See [Run a task without the window](#run-a-task-without-the-window).
+- **Google Chrome for the model**, through the MCP server of [SeleniumBase](https://github.com/seleniumbase/SeleniumBase). It is on by default. The first time, locode downloads SeleniumBase and its own Python (about 180 MB on disk). It uses a fresh Chrome profile, so your own sign-ins are not in it. Switch it off in Settings under MCP servers.
 - **Several terminals** with names you choose. Double-click a name to change it.
 - **Built-in browser** with several tabs, which you can also rename. Open it with the Browser button at the bottom. You and the model share the tabs: it can switch between them, open pages, read, click, type, choose options, go back and, with a vision model, look at a screenshot. It asks before it clicks or types, unless you change that in Settings.
 - **Picture viewer.** Click a picture in the file list to see it.
@@ -82,11 +84,11 @@ Every setting is listed in [src/config.ts](src/config.ts).
 
 ## Safety
 
-**Allow all** lets the model run any command with your user account's permissions, without asking. File edits are limited to the project folder, but commands are not. Undo covers file edits only, not what a command or MCP server did. The setting is remembered for each project.
+**Unattended** lets the model run any command with your user account's permissions, without asking. Web pages it reads can contain text that tries to mislead it, so use it in projects you have a copy of. File edits are limited to the project folder, but commands are not. Undo covers file edits only, not what a command or MCP server did. The setting is remembered for each project.
 
 The model opens web pages without asking, but asks before it clicks or types. You can change both in the settings. On macOS you can also limit its commands to the project folder, with or without internet. These limits do not exist on Windows yet.
 
-If you list the systems you are authorized to test, locode asks before a command, page or tool names another one, even with **Allow all** on. This is a reminder, not a firewall: it cannot see addresses that a script works out by itself.
+If you list the systems you are authorized to test, locode asks before a command, page or tool names another one. With **Unattended** on, it refuses instead. This is a reminder, not a firewall: it cannot see addresses that a script works out by itself.
 
 Checkpoints leave out files that Git ignores and files over 20 MB.
 
@@ -109,3 +111,16 @@ npm run tui      # terminal version
 [MIT](LICENSE)
 
 File icons are from [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme), MIT License.
+
+## Run a task without the window
+
+This does one task without asking anything, prints what happens and ends with exit code 0, or 1 if something went wrong. It fits schedules and scripts. A model server must be running.
+
+```sh
+# Mac app
+/Applications/locode.app/Contents/MacOS/locode --run "Update the prices in prices.csv from our shop" ~/my-project
+# From the source code
+bin/locode run "Update the prices in prices.csv from our shop" ~/my-project
+```
+
+On Windows, start `locode.exe` with the same `--run "task" folder`. The conversation is saved in the project, so you can read it later in the window.

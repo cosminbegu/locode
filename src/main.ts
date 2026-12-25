@@ -3,13 +3,15 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { App } from "./app.ts";
 import { loadConfig } from "./config.ts";
+import { runTask } from "./unattended.ts";
 import { ENTER, InputParser, LEAVE } from "./term.ts";
 
 const args = process.argv.slice(2);
 if (args.includes("--help") || args.includes("-h")) {
-  console.log("Usage: locode [folder] [--new]\n\n  folder   project to open (default: current folder)\n  --new    start a new conversation instead of continuing the last one");
+  console.log("Usage: locode [folder] [--new]\n       locode run \"task\" [folder]\n\n  folder   project to open (default: current folder)\n  --new    start a new conversation instead of continuing the last one\n  run      do one task without asking anything, print what happens, and exit");
   process.exit(0);
 }
+const task = args[0] === "run" ? (args.splice(0, 2)[1] ?? "") : null;
 const unknown = args.find((a) => a.startsWith("-") && a !== "--new");
 const dir = resolve(args.find((a) => !a.startsWith("-")) ?? ".");
 const problem = unknown
@@ -18,12 +20,21 @@ const problem = unknown
     ? `${dir} is not a folder.`
     : [homedir(), "/"].includes(realpathSync(dir))
       ? "Open a project folder, not your whole home folder. Example: locode ~/code/my-app"
+      : task !== null
+        ? task.trim()
+          ? ""
+          : "Say what to do. Example: locode run \"fix the failing test\""
       : !process.stdin.isTTY || !process.stdout.isTTY
         ? "locode needs an interactive terminal."
         : "";
 if (problem) {
   console.error(problem);
   process.exit(1);
+}
+
+if (task !== null) {
+  const code = await runTask(realpathSync(dir), task, (l) => console.log(l), (stop) => process.on("SIGINT", stop).on("SIGTERM", stop)).catch((e) => (console.error((e as Error).message), 1));
+  process.exit(code);
 }
 
 let app: App;

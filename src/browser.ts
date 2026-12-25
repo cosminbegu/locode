@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { cacheDir } from "./config.ts";
 import { isPrivate } from "./services.ts";
 
-const CHROMES = [
+export const CHROMES = [
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
   "/Applications/Chromium.app/Contents/MacOS/Chromium",
   "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
@@ -16,7 +16,7 @@ const CHROMES = [
   "/usr/bin/chromium",
 ];
 
-const SNAPSHOT = `(() => {
+export const SNAPSHOT = `(() => {
   const visible = (e) => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none"; };
   document.querySelectorAll("[data-locode-id]").forEach((e) => e.removeAttribute("data-locode-id"));
   const els = [...document.querySelectorAll("a[href],button,input,textarea,select,[role=button],[role=link],[role=checkbox],[role=tab],[contenteditable=true],[onclick]")].filter((e) => visible(e) && e.type !== "hidden").slice(0, 120);
@@ -65,6 +65,12 @@ export type Tabs = {
 };
 
 const PART = 6000;
+export type Page = { title: string; url: string; text: string; items: string[] };
+export function pageView(s: Page, part: number, tool: string): string {
+  const parts = Math.max(1, Math.ceil(s.text.length / PART));
+  const at = Math.min(Math.max(1, Math.floor(part) || 1), parts);
+  return `${s.title}\n${s.url}\n\nElements:\n${s.items.join("\n") || "(none)"}\n\nPage text${parts > 1 ? ` (part ${at} of ${parts}, use ${tool} with part for the others)` : ""}:\n${s.text.slice((at - 1) * PART, at * PART)}`;
+}
 
 export class Browser {
   localOnly = false;
@@ -261,12 +267,10 @@ export class Browser {
 
   async read(part = 1): Promise<string> {
     const s = await this.evaluate(SNAPSHOT);
-    const parts = Math.max(1, Math.ceil(s.text.length / PART));
-    const at = Math.min(Math.max(1, Math.floor(part) || 1), parts);
     const log = this.console.length ? `\n\nConsole:\n${this.console.join("\n")}` : "";
     const tabs = this.tabs?.list() ?? [];
     const which = tabs.length > 1 ? `Tab ${tabs.find((t) => t.current)?.id}, one of ${tabs.length} (see browser_tabs)\n` : "";
-    return `${which}${s.title}\n${s.url}\n\nElements:\n${s.items.join("\n") || "(none)"}\n\nPage text${parts > 1 ? ` (part ${at} of ${parts}, use browser_read with part for the others)` : ""}:\n${s.text.slice((at - 1) * PART, at * PART)}${log}`;
+    return `${which}${pageView(s, part, "browser_read")}${log}`;
   }
 
   async currentUrl(): Promise<string> {

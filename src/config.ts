@@ -53,6 +53,8 @@ export type Config = {
   browserAuto: "ask" | "open" | "all";
   /** "all" runs the commands of the model without asking, in every project. */
   commandAuto: "ask" | "all";
+  /** Works in every project without asking, unless it is switched off there. */
+  unattended: boolean;
   /** Limits for commands the model runs. Works on macOS only. */
   sandbox: SandboxMode;
   /** Blocks online models, web pages, MCP servers and everything else that leaves this computer or its network. */
@@ -94,8 +96,9 @@ const defaults: Config = {
   services: [],
   profiles: {},
   scores: {},
-  browserAuto: "open",
+  browserAuto: "all",
   commandAuto: "ask",
+  unattended: false,
   sandbox: "off",
   offline: false,
   notify: true,

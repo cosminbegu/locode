@@ -160,6 +160,7 @@ export function createSettings({ call, toast, pick, opened, chooseModel, openFil
   project("setCheckOn", () => ({ checkOn: field("setCheckOn").checked }));
   project("setCheck", () => ({ check: field("setCheck").value }));
   project("setScope", () => ({ scope: field("setScope").value }));
+  $("setUnattended").onchange = () => change({ unattended: field("setUnattended").value === "all" });
   $("setCommands").onchange = () => {
     const v = field("setCommands").value;
     attempt(async () => {
@@ -181,7 +182,8 @@ export function createSettings({ call, toast, pick, opened, chooseModel, openFil
     field("setCheckOn").checked = p.checkOn;
     if (document.activeElement !== $("setCheck")) field("setCheck").value = p.check;
     if (document.activeElement !== $("setScope")) field("setScope").value = p.scope;
-    $("scopeState").textContent = p.rules ? `${p.rules} ${p.rules === 1 ? "system is" : "systems are"} in scope. locode asks you before a command, page or tool names any other system, even with Allow all on. It cannot see addresses that a script works out by itself.` : "No systems are listed, so locode does not check where commands connect to.";
+    $("scopeState").textContent = p.rules ? `${p.rules} ${p.rules === 1 ? "system is" : "systems are"} in scope. locode asks you before a command, page or tool names any other system, or refuses it when working unattended. It cannot see addresses that a script works out by itself.` : "No systems are listed, so locode does not check where commands connect to.";
+    field("setUnattended").value = view!.unattended ? "all" : "project";
     field("setBrowser").value = view!.browserAuto;
     field("setCommands").value = view!.commandAuto === "all" ? "all" : view!.project.commands ? "project" : "ask";
     field("setSandbox").value = view!.sandbox;
@@ -386,7 +388,7 @@ export function createSettings({ call, toast, pick, opened, chooseModel, openFil
         if (s.tools.length) about.title = s.tools.join(", ");
         row.append(
           toggle(s.enabled, `Use ${s.name}`, async (on) => {
-            if (on && !s.id.startsWith("you:") && !confirm(`${s.name} comes from ${s.source}. Switching it on uses:\n\n${s.target}\n\nOnly continue if you trust it.`)) return drawExtensions();
+            if (on && s.source !== "locode" && !s.id.startsWith("you:") && !confirm(`${s.name} comes from ${s.source}. Switching it on uses:\n\n${s.target}\n\nOnly continue if you trust it.`)) return drawExtensions();
             await call("switchServer", s.id, on);
           }),
           about,

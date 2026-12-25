@@ -4,7 +4,7 @@ import { totalmem } from "node:os";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { Agent, type AgentEvents } from "./agent.ts";
 import { ActivityLog } from "./activity.ts";
-import { Browser, type Tabs } from "./browser.ts";
+import { Browser, type Page, pageView, SNAPSHOT, type Tabs } from "./browser.ts";
 import { suggestCheck } from "./check.ts";
 import { type Checkpoint, Checkpoints } from "./checkpoints.ts";
 import { compare, type CompareRun, type Contestant, READ_ONLY, type Task } from "./compare.ts";
@@ -14,6 +14,7 @@ import { cleanCompletion, type CompletionInput, planCompletion } from "./complet
 import { cacheDir, type Config, configPath, type Role, saveConfig } from "./config.ts";
 import { formatDuration } from "./format.ts";
 import { type Change, Git, type GitView } from "./git.ts";
+import { patience, numbered, READ_PAGE, readPageSpec, CHROME, CHROME_HELP, chromeCommand, chromeInstalled, chromeKind, describeChrome, hasChrome, installChrome, SELENIUMBASE } from "./chrome.ts";
 import { McpHub, parseServers, type ServerConfig, type ServerEntry, type ServerInfo } from "./mcp.ts";
 import { type Command, expandCommand, findPlugins, installPlugin, loadPlugins, type Plugin, projectCommands, readSkill, removePlugin } from "./plugins.ts";
 import { isDocument, readDocument } from "./documents.ts";
@@ -32,6 +33,7 @@ import { type Approval, approvalKey, approvalText, clip, resolveInside, runShell
 const PLAN_REQUEST = `
 
 Before you change anything: look at the project with your tools, then reply with a plan and stop. Start the reply with a line that says "Plan:", then list the steps as a short numbered list that names the files you will change. You cannot change files or run commands yet. If I only asked a question, answer it instead and write no plan.`;
+const UNATTENDED = "You work unattended. Nobody can answer questions or confirm steps, so never ask. Decide yourself, carry the task out to the end, and check the result. If one way fails, try another. If something is refused, go on without it. Finish with a short report of what you did, what you found and what is still open.";
 const isPlan = (text: string) => /^[\s#*_>-]*plan\b/im.test(text);
 
 export type Entry = { id: number; kind: "user" | "assistant" | "tool" | "notice" | "error"; text: string; detail?: string; state?: "running" | "ok" | "failed"; attached?: string[] };
@@ -66,7 +68,7 @@ export type Status = {
   usage: Usage;
 };
 export type Extensions = { commands: { name: string; description: string }[]; servers: ServerInfo[]; plugins: { name: string; description: string; version: string; enabled: boolean; summary: string; problem: string }[] };
-export type SettingsView = Pick<Config, "contextLimit" | "maxSteps" | "autoCompact" | "autocomplete" | "backupDir" | "chatUrls" | "modelDirs" | "prompts" | "activePrompt" | "browserAuto" | "commandAuto" | "sandbox" | "notify" | "checkUpdates" | "roles" | "tests"> & { usage: { key: string; usage: Usage }[];  sandboxAvailable: boolean; project: { commands: boolean; check: string; checkOn: boolean; scope: string; rules: number }; googleDrive: string[]; conversationsDir: string; services: { name: string; url: string; models: string[]; hasKey: boolean }[]; profiles: Record<string, Profile>; current: string };
+export type SettingsView = Pick<Config, "contextLimit" | "maxSteps" | "autoCompact" | "autocomplete" | "backupDir" | "chatUrls" | "modelDirs" | "prompts" | "activePrompt" | "browserAuto" | "commandAuto" | "unattended" | "sandbox" | "notify" | "checkUpdates" | "roles" | "tests"> & { usage: { key: string; usage: Usage }[];  sandboxAvailable: boolean; project: { commands: boolean; check: string; checkOn: boolean; scope: string; rules: number }; googleDrive: string[]; conversationsDir: string; services: { name: string; url: string; models: string[]; hasKey: boolean }[]; profiles: Record<string, Profile>; current: string };
 export type SessionEvent =
   | { type: "entry"; entry: Entry }
   | { type: "entries"; entries: Entry[] }
@@ -118,6 +120,8 @@ export class Session {
   private approval: { id: number; request: Approval; outside: string[]; resolve: (v: { ok: boolean; reason?: string }) => void } | null = null;
   private allowed = new Set<string>();
   private allowAll = false;
+  /** Unattended for as long as this session lasts. */
+  private once = false;
   /** Choices for this project that stay on this computer. */
   private choices: { allowAll?: boolean; imported?: boolean; allowedServers?: string[]; serviceModel?: string; planFirst?: boolean; check?: string; checkOff?: boolean; checkAllowed?: string; /** Commands run without asking in this project. */ commands?: boolean } = {};
   private store: Conversations;
@@ -126,6 +130,11 @@ export class Session {
   private backupPending = false;
   private storeProblem = "";
   private hub: McpHub;
+  private chromeSetup: { stop: AbortController; done: Promise<void> } | null = null;
+  private chromeProblem = "";
+  /** Counts the answers of the model, and notes in which one the page in Chrome changed. */
+  private step = 0;
+  private pageChanged = -1;
   private plugins: Plugin[] = [];
   private commands: Command[] = [];
   private projectServers = "";
@@ -201,6 +210,7 @@ export class Session {
     this.fimRequest?.abort();
     this.quick?.abort();
     this.downloading?.abort();
+    this.chromeSetup?.stop.abort();
     this.save();
     if (this.backupPending) this.backupNow();
     this.closed = true;
@@ -256,7 +266,7 @@ export class Session {
   /** Applies the general settings and then what is set for this model. */
   private configure(agent: Agent) {
     const p = this.profile(agent.backend);
-    Object.assign(agent, { contextLimit: p.context ?? this.cfg.contextLimit, maxSteps: this.cfg.maxSteps, autoCompact: this.cfg.autoCompact, thinking: p.thinking ?? this.cfg.thinking, temperature: p.temperature });
+    Object.assign(agent, { contextLimit: p.context ?? this.cfg.contextLimit, maxSteps: this.cfg.maxSteps, unattended: this.allowAll, autoCompact: this.cfg.autoCompact, thinking: p.thinking ?? this.cfg.thinking, temperature: p.temperature });
   }
 
   saveProfile(key: string, patch: Record<string, unknown>) {
@@ -350,7 +360,7 @@ export class Session {
     try {
       this.choices = JSON.parse(readFileSync(this.settingsFile, "utf8"));
     } catch {}
-    this.allowAll = this.choices.allowAll === true;
+    this.allowAll = this.once || (this.choices.allowAll ?? this.cfg.unattended);
     try {
       if (!this.choices.imported) this.importOld();
       const [last] = this.store.list();
@@ -435,8 +445,8 @@ export class Session {
   // ---- settings ----
 
   settings(): SettingsView {
-    const { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, browserAuto, commandAuto, sandbox, notify, checkUpdates, roles, tests } = this.cfg;
-    return { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, browserAuto, commandAuto, sandbox, notify, checkUpdates, roles, tests, usage: monthUsage(), sandboxAvailable, project: { commands: !!this.choices.commands, check: this.choices.check ?? suggestCheck(this.root), checkOn: !this.choices.checkOff, scope: this.scopeText(), rules: parseScope(this.scopeText()).rules.length }, googleDrive: googleDriveFolders(), conversationsDir: join(this.root, ".locode", "conversations"), // The keys stay out of the window.
+    const { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, browserAuto, commandAuto, unattended, sandbox, notify, checkUpdates, roles, tests } = this.cfg;
+    return { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, browserAuto, commandAuto, unattended, sandbox, notify, checkUpdates, roles, tests, usage: monthUsage(), sandboxAvailable, project: { commands: !!this.choices.commands, check: this.choices.check ?? suggestCheck(this.root), checkOn: !this.choices.checkOff, scope: this.scopeText(), rules: parseScope(this.scopeText()).rules.length }, googleDrive: googleDriveFolders(), conversationsDir: join(this.root, ".locode", "conversations"), // The keys stay out of the window.
       services: this.cfg.services.map((s) => ({ name: s.name, url: s.url, models: s.models.map((m) => m.id), hasKey: !!s.key })), profiles: this.cfg.profiles, current: this.agent ? keyOf(this.agent.backend) : "" };
   }
 
@@ -498,6 +508,8 @@ export class Session {
       if (!list.includes(v as T)) throw new Error("This choice is not available.");
       return v as T;
     };
+    if ("unattended" in patch) next.unattended = patch.unattended === true;
+    if ("unattended" in patch) this.allowAll = this.once || (this.choices.allowAll ?? patch.unattended === true);
     if ("commandAuto" in patch) next.commandAuto = oneOf(patch.commandAuto, ["ask", "all"] as const);
     if ("browserAuto" in patch) next.browserAuto = oneOf(patch.browserAuto, ["ask", "open", "all"] as const);
     if ("sandbox" in patch) next.sandbox = oneOf(patch.sandbox, ["off", "files", "local"] as const);
@@ -548,7 +560,40 @@ export class Session {
         this.add("error", `.mcp.json could not be read: ${(e as Error).message}`);
       }
     for (const p of on) for (const [name, c] of Object.entries(p.servers)) guarded(`plugin:${p.name}:${name}`, name, `plugin ${p.name}`, c, { CLAUDE_PLUGIN_ROOT: p.dir });
+    if (this.chromeOn()) {
+      if (chromeInstalled()) servers.unshift({ id: CHROME, name: "Chrome", source: "locode", config: { command: chromeCommand(), args: [] }, enabled: true, cwd: this.root, builtin: true });
+      else void this.setUpChrome();
+    } else this.chromeSetup?.stop.abort();
     this.hub.sync(this.cfg.offline ? servers.map((s) => ({ ...s, enabled: false })) : servers);
+  }
+
+  private chromeOn() {
+    return !this.cfg.offline && !this.cfg.disabledMcp.includes(`built-in ${CHROME}`) && !process.env.LOCODE_NO_SETUP;
+  }
+
+  /** Fetches SeleniumBase the first time. The rest of locode can be used meanwhile. */
+  private setUpChrome() {
+    if (this.chromeSetup || this.chromeProblem || this.closed) return;
+    const stop = new AbortController();
+    this.add("notice", "Getting Google Chrome ready for the model. This happens once and downloads SeleniumBase.");
+    const done = installChrome(stop.signal)
+      .then(() => this.add("notice", "Google Chrome is ready for the model."))
+      .catch((e) => {
+        if (stop.signal.aborted) return;
+        this.chromeProblem = (e as Error).message;
+        this.add("notice", `The model cannot use Google Chrome yet: ${this.chromeProblem} You can try again in Settings, under MCP servers.`);
+      })
+      .then(() => {
+        this.chromeSetup = null;
+        if (!this.closed) this.loadExtensions();
+      });
+    this.chromeSetup = { stop, done };
+  }
+
+  /** Waits until the model can use Chrome, or it is clear that it cannot. */
+  async chromeReady() {
+    while (this.chromeSetup) await this.chromeSetup.done;
+    for (let i = 0; i < 600 && this.hub.info().some((s) => s.state === "starting"); i++) await new Promise((r) => setTimeout(r, 100));
   }
 
   private readProjectServers(): string {
@@ -563,7 +608,7 @@ export class Session {
     const count = (n: number, one: string) => (n ? [`${n} ${one}${n === 1 ? "" : "s"}`] : []);
     return {
       commands: this.commands.map(({ name, description }) => ({ name, description })),
-      servers: this.hub.info(),
+      servers: [...(this.hub.info().some((s) => s.id === CHROME) ? [] : [this.chromeInfo()]), ...this.hub.info()],
       plugins: this.plugins.map((p) => ({
         name: p.name,
         description: p.description,
@@ -578,6 +623,11 @@ export class Session {
         ].join(", "),
       })),
     };
+  }
+
+  private chromeInfo(): ServerInfo {
+    const on = this.chromeOn();
+    return { id: CHROME, name: "Chrome", source: "locode", target: `SeleniumBase ${SELENIUMBASE}`, enabled: on, state: !on ? "off" : this.chromeProblem ? "failed" : "starting", error: on ? this.chromeProblem : "", tools: [], tokens: 0 };
   }
 
   private extensionsChanged() {
@@ -602,6 +652,12 @@ export class Session {
   }
 
   switchServer(id: string, on: boolean) {
+    if (id === CHROME) {
+      const others = this.cfg.disabledMcp.filter((n) => n !== `built-in ${CHROME}`);
+      if (on && this.cfg.offline) throw new Error("Offline is on. Switch it off to let the model use Chrome.");
+      this.chromeProblem = "";
+      return this.saveServers({ disabledMcp: on ? others : [...others, `built-in ${CHROME}`] });
+    }
     if (id.startsWith("you:")) {
       const name = id.slice(4);
       const others = this.cfg.disabledMcp.filter((n) => n !== name);
@@ -622,6 +678,10 @@ export class Session {
   }
 
   restartServer(id: string) {
+    if (id === CHROME && !chromeInstalled()) {
+      this.chromeProblem = "";
+      return this.loadExtensions();
+    }
     this.hub.restart(id);
   }
 
@@ -651,12 +711,13 @@ export class Session {
   private equip(agent: Agent) {
     const skills = this.commands.filter((c) => c.modelMayUse).slice(0, 60);
     agent.extraTools = [
+      ...(this.hub.named(CHROME, "run_javascript") ? [readPageSpec] : []),
       ...this.hub.specs(),
       ...(skills.length ? [{ name: "use_skill", description: "Open a skill, which holds instructions for a kind of task. Set file to read another file of the skill.", parameters: { type: "object", properties: { name: { type: "string", enum: skills.map((s) => s.name) }, file: { type: "string" } }, required: ["name"] } }] : []),
     ];
     const own = this.prompt()?.text.trim();
     const about = skills.length ? `Skills you can open with use_skill. Open one before starting a task it covers:\n${skills.map((s) => `- ${s.name}: ${s.description}`).join("\n")}` : "";
-    agent.setInstructions([own && `Instructions from the user, which apply to everything you do here:\n${own}`, this.aboutScope(), about].filter(Boolean).join("\n\n"));
+    agent.setInstructions([own && `Instructions from the user, which apply to everything you do here:\n${own}`, this.aboutScope(), about, this.hub.info().some((s) => s.id === CHROME && s.state === "ready") && CHROME_HELP, this.allowAll && UNATTENDED].filter(Boolean).join("\n\n"));
   }
 
   private external(name: string, args: Record<string, any>, signal: AbortSignal): Promise<string> | null {
@@ -664,13 +725,77 @@ export class Session {
       const skill = this.commands.find((c) => c.modelMayUse && c.name === args.name);
       return skill ? (async () => readSkill(skill, args.file ? String(args.file) : undefined))() : Promise.reject(new Error(`There is no skill named ${args.name}.`));
     }
+    if (name === READ_PAGE) return this.chromePage(signal, Number(args.part) || 1);
     const at = this.hub.find(name);
     if (!at) return null;
+    if (at.id === CHROME) return this.chrome(name, at.tool, args, signal);
     return (async () => {
       const verdict = await this.approve({ kind: "mcp", server: at.server, tool: at.tool, args: JSON.stringify(args, null, 2) });
       if (!verdict.ok) throw new Error(`The user did not allow this tool.${verdict.reason ? ` They said: ${verdict.reason}` : ""}`);
       return this.hub.call(name, args, signal);
     })();
+  }
+
+  private async chrome(name: string, tool: string, given: Record<string, any>, signal: AbortSignal): Promise<string> {
+    const args = numbered(given);
+    // Several calls in one answer were written before the model saw the new page, where the numbers mean something else.
+    if (this.pageChanged === this.step && JSON.stringify(args) !== JSON.stringify(given)) throw new Error("The page changed after your previous action, so this number may now be another element. Use the numbers from the latest result.");
+    if (args.url && !/^(https?:\/\/|about:blank$)/i.test(String(args.url))) args.url = /^[\w.-]+(:\d+)?(\/|$)/.test(String(args.url)) ? `${/^(localhost|127\.)/.test(String(args.url)) ? "http" : "https"}://${args.url}` : "";
+    if (given.url && !args.url) throw new Error("Only http and https addresses can be opened.");
+    if (tool === "start_browser") {
+      if (args.headless === undefined && this.cfg.headlessBrowser) args.headless = true;
+      if (!hasChrome() && !args.browser_executable_path) args.use_chromium = true;
+    }
+    const kind = chromeKind(tool);
+    if (kind === "acts" || (args.url && args.url !== "about:blank")) {
+      const url = args.url || (JSON.parse(await this.hub.call(this.hub.named(CHROME, "get_page_info"), {}, signal)).url as string);
+      const { origin } = new URL(url);
+      const verdict = await this.approve({ kind: "browser", action: tool === "run_javascript" ? `Run this on ${origin}:\n${args.expression}` : `${describeChrome(tool, given)} ${args.text ? JSON.stringify(args.text) : ""} on ${origin}`, origin, opens: kind === "opens", ...(tool === "run_javascript" ? { code: String(args.expression) } : {}) });
+      if (!verdict.ok) throw new Error(`The user did not allow this.${verdict.reason ? ` They said: ${verdict.reason}` : ""}`);
+    }
+    const tabs = tool === "click_element" ? await this.chromeTabs(signal) : 0;
+    const act = () => this.hub.call(name, args, tool === "start_browser" ? AbortSignal.any([signal, AbortSignal.timeout(patience.start)]) : signal);
+    const out = await act().catch(async (e) => {
+      signal.throwIfAborted();
+      if (tool !== "start_browser" || !/abort|time/i.test(`${e}`)) throw e;
+      await this.hub.revive(CHROME);
+      return act().catch(() => {
+        throw new Error("Chrome did not start, also not on a second try.");
+      });
+    });
+    // SeleniumBase reports its problems as ordinary text.
+    if (/^Error( (in|starting|calling) |:)/.test(out)) throw new Error(out.replace(/^Error:? ?/, ""));
+    if ((tool === "start_browser" && !args.url) || !["start_browser", "open_url", "click_element", "type_text", "select_option", "solve_captcha", "manage_history", "manage_tabs"].includes(tool)) return out;
+    if (tool !== "type_text" && tool !== "select_option") this.pageChanged = this.step;
+    let moved = "";
+    if (tool === "click_element") {
+      await new Promise((r) => setTimeout(r, 300));
+      if ((await this.chromeTabs(signal)) > tabs) moved = "\nThis opened a new tab, and you are in it now.";
+    }
+    // SeleniumBase itself stays on the old tab, or on one that is gone.
+    if (moved || args.action === "close_active_tab") await this.hub.call(this.hub.named(CHROME, "manage_tabs"), { action: "switch_to_newest_tab" }, signal).catch(() => {});
+    const filled = tool === "type_text" || tool === "select_option";
+    const view = await this.chromePage(signal, 1, filled).catch((e) => `The page could not be read: ${(e as Error).message}`);
+    return `${out.replace(/\[data-locode-id="(\d+)"\]/g, "$1")}${moved}\n\n${view}`;
+  }
+
+  private async chromeTabs(signal: AbortSignal): Promise<number> {
+    const list = await this.hub.call(this.hub.named(CHROME, "manage_tabs"), { action: "list_tabs" }, signal).catch(() => "");
+    return list.match(/"index":/g)?.length ?? 0;
+  }
+
+  /** What the page in Chrome shows now, or only its fields and buttons. */
+  private async chromePage(signal: AbortSignal, part = 1, brief = false): Promise<string> {
+    const js = async (expression: string) => {
+      const out = await this.hub.call(this.hub.named(CHROME, "run_javascript"), { expression }, signal);
+      if (/^Error in /.test(out)) throw new Error(out.replace(/^Error in /, ""));
+      return out;
+    };
+    await new Promise((r) => setTimeout(r, 400));
+    for (let i = 0; i < 80 && !/complete/.test(await js("document.readyState").catch(() => "")); i++) await new Promise((r) => setTimeout(r, 100));
+    signal.throwIfAborted();
+    const page = JSON.parse(await js(`JSON.stringify(${SNAPSHOT})`)) as Page;
+    return brief ? `Elements:\n${page.items.join("\n")}` : pageView(page, part, READ_PAGE);
   }
 
   private useBackend(b: Backend) {
@@ -804,11 +929,16 @@ export class Session {
 
   private approve(request: Approval): Promise<{ ok: boolean; reason?: string }> {
     if (request.kind === "browser" && this.cfg.offline && !isPrivate(request.origin)) return Promise.resolve({ ok: false, reason: "Offline mode is on, so only pages on this computer or network can be opened." });
-    const outside = request.kind === "edit" || request.kind === "plan" ? [] : outsideScope(request.kind === "browser" ? request.origin : approvalText(request), parseScope(this.scopeText()));
+    const outside = request.kind === "edit" || request.kind === "plan" ? [] : outsideScope(request.kind === "browser" ? `${request.origin}\n${request.code ?? ""}` : approvalText(request), parseScope(this.scopeText()));
     const browsing = request.kind === "browser" && (this.cfg.browserAuto === "all" || (this.cfg.browserAuto === "open" && request.opens));
     const command = request.kind === "command" && (this.cfg.commandAuto === "all" || !!this.choices.commands);
-    // A plan is a question to the user, and leaving the scope always needs a person to agree.
-    if (!outside.length && request.kind !== "plan" && (this.allowAll || browsing || command || this.allowed.has(approvalKey(request)))) {
+    // Leaving the scope always needs a person to agree, so without one the answer is no.
+    if (this.allowAll && outside.length) {
+      this.permission = "Refused, not in scope";
+      return Promise.resolve({ ok: false, reason: `${outside.join(", ")} is not in the scope of this project.` });
+    }
+    // A plan is a question to the user.
+    if (!outside.length && (request.kind !== "plan" || this.allowAll) && (this.allowAll || browsing || command || this.allowed.has(approvalKey(request)))) {
       this.permission = "Automatic";
       return Promise.resolve({ ok: true });
     }
@@ -822,11 +952,17 @@ export class Session {
     });
   }
 
+  /** For a task started from outside the window. Not remembered. */
+  unattendedNow() {
+    this.once = this.allowAll = true;
+  }
+
   /** Remembered for this project only, so other projects still ask. */
   setAllowAll(on: boolean) {
     this.allowAll = this.choices.allowAll = on;
     this.saveChoices();
-    if (on && this.approval && !this.approval.outside.length && this.approval.request.kind !== "plan") this.answer(true);
+    if (this.agent) this.configure(this.agent);
+    if (on && this.approval) this.answer(!this.approval.outside.length);
     this.status();
   }
 
@@ -1085,8 +1221,9 @@ export class Session {
       browser_click: `Click element ${a.element}`,
       browser_type: `Type into element ${a.element}`,
     };
+    if (c.name === READ_PAGE) return "Read page in Chrome";
     const at = this.hub.find(c.name);
-    if (at) return `${at.server}: ${at.tool}`;
+    if (at) return at.id === CHROME ? describeChrome(at.tool, a) : `${at.server}: ${at.tool}`;
     if (c.name === "use_skill") return `Open skill ${a.name}`;
     return (names[c.name] ?? c.name).trim();
   }
@@ -1182,6 +1319,7 @@ export class Session {
       };
       const events: AgentEvents = {
         onStep: () => {
+          this.step++;
           reply = null;
           this.thinkingText = "";
           this.status();
@@ -1266,7 +1404,7 @@ export class Session {
         ctl.signal.throwIfAborted();
         if (verdict.ok) {
           const changed = verdict.reason && verdict.reason.trim() !== plan;
-          this.add("notice", changed ? "You approved the plan with changes." : "You approved the plan.");
+          this.add("notice", this.allowAll ? "Carrying out the plan." : changed ? "You approved the plan with changes." : "You approved the plan.");
           await turn(changed ? `I changed the plan. Carry out this version now, step by step:\n${verdict.reason}` : "The plan is approved. Carry it out now, step by step.", false);
           break;
         }

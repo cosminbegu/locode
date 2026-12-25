@@ -91,12 +91,12 @@
           <button id="openSettings" class="tool-button" title="Settings" aria-label="Settings">
             <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5h7M12.5 4.5h2M1.5 11.5h2M7.5 11.5h7M8.5 4.5a2 2 0 1 0 4 0a2 2 0 1 0-4 0M3.5 11.5a2 2 0 1 0 4 0a2 2 0 1 0-4 0" /></svg>
           </button>
-          <label id="allowLabel" title="Let the model edit files, run commands and use the browser in this project without asking"><input type="checkbox" id="allowAll" /> Allow all</label>
+          <label id="allowLabel" title="The model works on its own in this project until the task is done. It edits files, runs commands and uses the browser without asking"><input type="checkbox" id="allowAll" /> Unattended</label>
           <label title="Slower, more careful replies"><input type="checkbox" id="think" /> Think</label>
           <label title="The model shows you its plan, and changes nothing until you agree"><input type="checkbox" id="plan" /> Plan</label>
           <button id="undo" title="Revert the files changed by the last request">Undo</button>
           <button id="history" title="Open an earlier conversation">History</button>
-          <button id="new">New chat</button>
+          <button id="new" title="Start a new chat">New</button>
         </header>
         <div id="setup" hidden>
           <span>Autocomplete and semantic search need two small models (about 4 GB).</span>
@@ -166,6 +166,7 @@
         <h2>What the model may do</h2>
         <div class="grid">
           <label for="setBrowser">Web pages</label><select id="setBrowser"><option value="ask">Always ask</option><option value="open">Open pages without asking</option><option value="all">Open, click and type without asking</option></select>
+          <label for="setUnattended">Unattended work</label><select id="setUnattended"><option value="project">Where I switch it on above the chat</option><option value="all">In every project</option></select>
           <label for="setCommands">Commands</label><select id="setCommands"><option value="ask">Ask each time</option><option value="project">Run without asking in this project</option><option value="all">Run without asking in all projects</option></select>
           <label for="setSandbox">Limits for commands the model runs</label><select id="setSandbox"><option value="off">None</option><option value="files">Can only write in this project</option><option value="local">Can only write in this project, no internet</option></select>
         </div>

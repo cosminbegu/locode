@@ -47,6 +47,12 @@ How to work:
 - When finished, stop calling tools and say in one or two sentences what you did.${project}`;
 }
 
+/** The reply asks for permission, or announces a step instead of taking it. */
+export const waiting = (reply: string) => {
+  const end = reply.replace(/<think>[\s\S]*?<\/think>/g, "").trim().slice(-300);
+  return /\b(shall i|should i|would you like me|do you want me|may i|can i (go|proceed|continue)|please (confirm|provide|tell me))\b/i.test(end) || /\b(i('ll| will)|let me|i am going to|i'm going to) (now|next|start|begin|try|open|check|look|continue|proceed|click|read|run)\b[^\n]*$/i.test(end);
+};
+
 export class Agent {
   backend: Backend;
   messages: Message[];
@@ -58,6 +64,8 @@ export class Agent {
   autoCompact: boolean;
   /** Tools beyond the built-in ones, such as those from MCP servers. */
   extraTools: ToolSpec[] = [];
+  /** Nobody is there to answer, so it goes on by itself for much longer. */
+  unattended = false;
   /** Limits the model to these built-in tools. */
   onlyTools: string[] | null = null;
   temperature?: number;
@@ -235,6 +243,7 @@ export class Agent {
     this.messages.push({ role: "user", content: input, ...(images.length ? { images } : {}) });
     const seen = new Map<string, { count: number; result: string; message: Message }>();
     let nudges = 0;
+    let pushes = 0;
     let stuck = 0;
     let edited = false;
     let checks = 0;
@@ -242,7 +251,7 @@ export class Agent {
 
     for (let step = 0; ; step++) {
       signal.throwIfAborted();
-      const mustStop = step >= this.maxSteps || stuck >= 3;
+      const mustStop = step >= this.maxSteps * (this.unattended ? 10 : 1) || stuck >= 3;
       if (mustStop) {
         const why = stuck >= 3 ? "you are repeating the same actions" : "the step limit was reached";
         ev.onNotice(`Stopping: ${why.replace("you are", "the model was")}.`);
@@ -256,6 +265,11 @@ export class Agent {
       if (!r.toolCalls.length) {
         if ((r.truncated || !r.content.trim()) && nudges++ < 2) {
           this.messages.push({ role: "user", synthetic: true, content: r.truncated ? "Your reply was cut off. Continue, and keep it shorter." : "Your reply was empty. Continue with the task, or give the final answer." });
+          continue;
+        }
+        if (this.unattended && !this.onlyTools && step > 0 && pushes < 3 && waiting(r.content)) {
+          pushes++;
+          this.messages.push({ role: "user", synthetic: true, content: "Nobody is here to answer. If the task is not finished, decide yourself and go on with your tools now. If it is finished, give the final result without a question." });
           continue;
         }
         if (edited && ctx.check && checks++ < 3) {
