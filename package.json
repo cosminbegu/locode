@@ -1,6 +1,6 @@
 {
   "name": "locode",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "Coding app for local models (llama.cpp and Ollama)",
   "license": "MIT",
   "repository": {
@@ -63,7 +63,10 @@
     "win": {
       "target": [
         "nsis"
-      ]
+      ],
+      "signtoolOptions": {
+        "sign": "./build/fix-uninstaller.cjs"
+      }
     },
     "nsis": {
       "oneClick": false,
