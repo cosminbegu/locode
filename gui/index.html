@@ -44,6 +44,7 @@
             <button id="browserReload" type="button" class="tool-button" title="Reload" aria-label="Reload"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2v3h-3" /></svg></button>
             <input id="browserUrl" aria-label="Web address" placeholder="Web address, such as localhost:3000" spellcheck="false" autocomplete="off" />
             <span id="browserBusy" role="status" hidden>The model is using this page</span>
+            <button id="browserNew" type="button" class="tool-button" title="New browser tab" aria-label="New browser tab">+</button>
             <button id="browserOutside" type="button" title="Open this page in your usual browser">Open outside</button>
           </form>
           <div id="browserPage"><p class="hint">Enter an address above, or ask the model to open a page. You both use the same page.</p></div>
@@ -71,14 +72,13 @@
         <div id="terminalSplit" class="split across" hidden></div>
         <section id="terminal" aria-label="Terminal" hidden>
           <header>
-            <button id="showShell">Terminal</button>
-            <button id="showRun" hidden>Run</button>
+            <div id="terminalTabs"></div>
+            <button id="newTerminal" class="tool-button" title="New terminal" aria-label="New terminal">+</button>
             <span></span>
             <button id="stopRun" hidden>Stop</button>
-            <button id="closeTerminal" class="tool-button" title="Hide terminal" aria-label="Hide terminal">×</button>
+            <button id="closeTerminal" class="tool-button" title="Hide terminals" aria-label="Hide terminals">⌄</button>
           </header>
-          <div id="shellScreen" class="screen"></div>
-          <div id="runScreen" class="screen" hidden></div>
+          <div id="screens"></div>
         </section>
       </section>
       <div class="split" data-for="chat"></div>
@@ -117,7 +117,7 @@
         </form>
       </section>
     </main>
-    <footer id="status"><button id="terminalButton">Terminal</button><button id="browserButton" title="Open the browser tab">Browser</button><button id="gitButton" title="Changes and checkpoints"></button><span id="where"></span><span id="info"></span><span id="online" title="Your messages and the files the model reads are sent to this service"></span><span id="cost" title="What online models used in this conversation. An estimate from the prices in Model profiles"></span><button id="offline" aria-pressed="false"></button><button id="context" title="Summarize the conversation to free up context"></button><button id="update" hidden></button><span id="release"></span></footer>
+    <footer id="status"><button id="terminalButton">Terminal</button><button id="browserButton" title="Open the browser">Browser</button><button id="gitButton" title="Changes and checkpoints"></button><span id="where"></span><span id="info"></span><span id="online" title="Your messages and the files the model reads are sent to this service"></span><span id="cost" title="What online models used in this conversation. An estimate from the prices in Model profiles"></span><button id="offline" aria-pressed="false"></button><button id="context" title="Summarize the conversation to free up context"></button><button id="update" hidden></button><span id="release"></span></footer>
     <section id="settings" class="sheet" aria-label="Settings" hidden>
       <div class="page">
         <header><h1>Settings</h1><button id="closeSettings">Done</button></header>
@@ -166,6 +166,7 @@
         <h2>What the model may do</h2>
         <div class="grid">
           <label for="setBrowser">Web pages</label><select id="setBrowser"><option value="ask">Always ask</option><option value="open">Open pages without asking</option><option value="all">Open, click and type without asking</option></select>
+          <label for="setCommands">Commands</label><select id="setCommands"><option value="ask">Ask each time</option><option value="project">Run without asking in this project</option><option value="all">Run without asking in all projects</option></select>
           <label for="setSandbox">Limits for commands the model runs</label><select id="setSandbox"><option value="off">None</option><option value="files">Can only write in this project</option><option value="local">Can only write in this project, no internet</option></select>
         </div>
         <p id="sandboxHint" class="hint"></p>

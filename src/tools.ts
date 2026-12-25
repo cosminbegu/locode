@@ -71,8 +71,9 @@ export const TOOL_SPECS: ToolSpec[] = [
   ),
   spec("write_file", "Create a new file, or replace a whole small file. Prefer edit_file for existing files.", { path: str, content: str }, ["path", "content"]),
   spec("run_command", "Run a shell command in the project folder, such as tests or a build. Not for long-running servers.", { command: str }, ["command"]),
-  spec("browser_open", "Open an http(s) URL in a real browser. Returns page text, numbered elements and console messages.", { url: str }, ["url"]),
+  spec("browser_open", "Open an http(s) URL in a real browser. Returns page text, numbered elements and console messages. Set new_tab to keep the current page open too.", { url: str, new_tab: { type: "boolean" } }, ["url"]),
   spec("browser_read", "Read the current browser page, which the user may have opened. Long pages have several parts.", { part: int }, []),
+  spec("browser_tabs", "List the open browser tabs. With a tab number, work in that tab from now on.", { tab: int }, []),
   spec("browser_back", "Go back to the previous browser page.", {}, []),
   spec("browser_screenshot", "Look at a picture of the browser page, to check layout and design.", {}, []),
   spec("browser_click", "Click a numbered element from the last browser result.", { element: int }, ["element"]),
@@ -283,10 +284,12 @@ export async function runTool(name: string, args: Record<string, any>, ctx: Tool
       }
       if (!/^https?:$/.test(url.protocol)) throw new ToolError("Only http and https URLs can be opened.");
       await approveBrowser(ctx, `Open ${url.href}`, url.origin, true);
-      return clip(await ctx.browser.open(url.href), 9000);
+      return clip(await ctx.browser.open(url.href, args.new_tab === true || args.new_tab === "true"), 9000);
     }
     case "browser_read":
       return clip(await ctx.browser.read(Number(args.part ?? 1)), 9000);
+    case "browser_tabs":
+      return clip(await ctx.browser.switchTab(args.tab === undefined || args.tab === null || args.tab === "" ? undefined : Number(args.tab)), 9000);
     case "browser_back":
       return clip(await ctx.browser.back(), 9000);
     case "browser_screenshot": {
@@ -298,15 +301,22 @@ export async function runTool(name: string, args: Record<string, any>, ctx: Tool
     case "browser_click": {
       const origin = new URL(await ctx.browser.currentUrl()).origin;
       await approveBrowser(ctx, `Click element ${args.element} on ${origin}`, origin);
+      await sameSite(ctx, origin);
       return clip(await ctx.browser.click(Number(args.element)), 9000);
     }
     case "browser_type": {
       const origin = new URL(await ctx.browser.currentUrl()).origin;
       await approveBrowser(ctx, `Type ${JSON.stringify(args.text)} on ${origin}`, origin);
+      await sameSite(ctx, origin);
       return clip(await ctx.browser.type(Number(args.element), args.text, args.submit === true || args.submit === "true"), 9000);
     }
   }
   throw new ToolError(`Unhandled tool ${name}.`);
+}
+
+/** The user may have gone elsewhere in this tab while the question was open. */
+async function sameSite(ctx: ToolContext, origin: string) {
+  if (new URL(await ctx.browser.currentUrl()).origin !== origin) throw new ToolError("The page has changed in the meantime. Call browser_read to see it.");
 }
 
 async function approveBrowser(ctx: ToolContext, action: string, origin: string, opens = false) {

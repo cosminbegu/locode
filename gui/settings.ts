@@ -160,6 +160,14 @@ export function createSettings({ call, toast, pick, opened, chooseModel, openFil
   project("setCheckOn", () => ({ checkOn: field("setCheckOn").checked }));
   project("setCheck", () => ({ check: field("setCheck").value }));
   project("setScope", () => ({ scope: field("setScope").value }));
+  $("setCommands").onchange = () => {
+    const v = field("setCommands").value;
+    attempt(async () => {
+      // Asking again must also end what was allowed for this project.
+      await call("changeProject", { commands: v === "project" });
+      await change({ commandAuto: v === "all" ? "all" : "ask" });
+    });
+  };
   $("setBrowser").onchange = () => change({ browserAuto: field("setBrowser").value as SettingsView["browserAuto"] });
   $("setSandbox").onchange = () => change({ sandbox: field("setSandbox").value as SettingsView["sandbox"] });
   $("activityReport").onclick = () =>
@@ -175,6 +183,7 @@ export function createSettings({ call, toast, pick, opened, chooseModel, openFil
     if (document.activeElement !== $("setScope")) field("setScope").value = p.scope;
     $("scopeState").textContent = p.rules ? `${p.rules} ${p.rules === 1 ? "system is" : "systems are"} in scope. locode asks you before a command, page or tool names any other system, even with Allow all on. It cannot see addresses that a script works out by itself.` : "No systems are listed, so locode does not check where commands connect to.";
     field("setBrowser").value = view!.browserAuto;
+    field("setCommands").value = view!.commandAuto === "all" ? "all" : view!.project.commands ? "project" : "ask";
     field("setSandbox").value = view!.sandbox;
     $<HTMLSelectElement>("setSandbox").disabled = !view!.sandboxAvailable;
     $("sandboxHint").textContent = view!.sandboxAvailable ? "With limits on, commands also cannot read your SSH, cloud and API keys. Some tools fail because of that, such as git push over SSH. Your own terminal is not limited." : "These limits use a feature of macOS and are not available on this system yet.";

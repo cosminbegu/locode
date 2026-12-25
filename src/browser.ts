@@ -49,7 +49,20 @@ export function address(typed: string): string {
 
 /** A page that is already there, such as the browser tab of the app. */
 export type Link = { send(method: string, params: object): Promise<any>; close(): void };
-export type Connect = (create: boolean, event: (m: { method: string; params: any }) => void, closed: () => void) => Promise<Link | null>;
+export type TabInfo = { id: number; name: string; url: string; title: string; /** The one the model works in. */ current: boolean };
+/** The browser tabs of the app. The model works in one of them at a time. */
+export type Tabs = {
+  /** Connects to the model's tab, or returns null when it has none. */
+  connect(event: (m: { method: string; params: any }) => void, closed: () => void): Promise<Link | null>;
+  list(): TabInfo[];
+  /** Makes a tab for the model. */
+  add(): Promise<void>;
+  choose(id: number): boolean;
+  /** Whether the model may load another page in its tab, or the user opened what is there. */
+  mayReplace(): boolean;
+  /** For a new request, the model starts from the tab the user looked at last. */
+  follow(): void;
+};
 
 const PART = 6000;
 
@@ -63,18 +76,18 @@ export class Browser {
   private listeners = new Set<(method: string) => void>();
   private console: string[] = [];
   private link: Link | null = null;
-  private connect: Connect | null;
+  private tabs: Tabs | null;
   private shots = 0;
 
-  constructor(headless: boolean, connect: Connect | null = null) {
+  constructor(headless: boolean, tabs: Tabs | null = null) {
     this.headless = headless;
-    this.connect = connect;
+    this.tabs = tabs;
   }
 
   /** Uses the browser tab of the app. The user may have opened or closed it in the meantime. */
-  private async join(create: boolean): Promise<boolean> {
+  private async join(): Promise<boolean> {
     if (this.link) return true;
-    const link = await this.connect!(create, (m) => this.receive(m), () => (this.link = null));
+    const link = await this.tabs!.connect((m) => this.receive(m), () => (this.link = null));
     if (!link) return false;
     this.link = link;
     this.console = [];
@@ -83,7 +96,6 @@ export class Browser {
   }
 
   private async start() {
-    if (this.connect) return void (await this.join(true));
     if (this.ws?.readyState === WebSocket.OPEN) return;
     this.close();
     const bin = CHROMES.find((c) => existsSync(c));
@@ -148,8 +160,8 @@ export class Browser {
   }
 
   private async send(method: string, params: object = {}): Promise<any> {
-    if (this.connect) {
-      if (!this.link && !(await this.join(false))) throw new Error("The browser is not open. Use browser_open first.");
+    if (this.tabs) {
+      if (!this.link && !(await this.join())) throw new Error(this.tabs.list().length ? "Your tab was closed. Use browser_tabs to choose another one, or browser_open." : "The browser is not open. Use browser_open first.");
       let timer: NodeJS.Timeout | undefined;
       const late = new Promise((_, reject) => (timer = setTimeout(() => reject(new Error(`The browser did not respond to ${method}.`)), 30_000)));
       return Promise.race([this.link!.send(method, params), late]).finally(() => clearTimeout(timer));
@@ -189,8 +201,38 @@ export class Browser {
     return r.result.value;
   }
 
-  async open(url: string): Promise<string> {
-    await this.start();
+  /** Lets go of the current tab, so that the next action connects to the one that is chosen then. */
+  private leave() {
+    this.link?.close();
+    this.link = null;
+  }
+
+  follow() {
+    this.leave();
+    this.tabs?.follow();
+  }
+
+  /** Lists the tabs, or moves to one of them. */
+  async switchTab(id?: number): Promise<string> {
+    if (!this.tabs) return `There is only one tab here.\n\n${await this.read()}`;
+    if (id !== undefined) {
+      this.leave();
+      if (!this.tabs.choose(id)) throw new Error(`There is no tab ${id}. Call browser_tabs without a number to see them.`);
+      return this.read();
+    }
+    const all = this.tabs.list();
+    return all.map((t) => `[${t.id}] ${t.name ? `${JSON.stringify(t.name)} ` : ""}${t.title || "(empty)"} ${t.url}${t.current ? "  <- your tab" : ""}`).join("\n") || "No tabs are open.";
+  }
+
+  async open(url: string, newTab = false): Promise<string> {
+    if (!this.tabs) await this.start();
+    else {
+      if (newTab || !this.tabs.mayReplace()) {
+        this.leave();
+        await this.tabs.add();
+      }
+      await this.join();
+    }
     this.console = [];
     const loaded = this.waitLoad(15_000);
     const nav = await this.send("Page.navigate", { url });
@@ -222,7 +264,9 @@ export class Browser {
     const parts = Math.max(1, Math.ceil(s.text.length / PART));
     const at = Math.min(Math.max(1, Math.floor(part) || 1), parts);
     const log = this.console.length ? `\n\nConsole:\n${this.console.join("\n")}` : "";
-    return `${s.title}\n${s.url}\n\nElements:\n${s.items.join("\n") || "(none)"}\n\nPage text${parts > 1 ? ` (part ${at} of ${parts}, use browser_read with part for the others)` : ""}:\n${s.text.slice((at - 1) * PART, at * PART)}${log}`;
+    const tabs = this.tabs?.list() ?? [];
+    const which = tabs.length > 1 ? `Tab ${tabs.find((t) => t.current)?.id}, one of ${tabs.length} (see browser_tabs)\n` : "";
+    return `${which}${s.title}\n${s.url}\n\nElements:\n${s.items.join("\n") || "(none)"}\n\nPage text${parts > 1 ? ` (part ${at} of ${parts}, use browser_read with part for the others)` : ""}:\n${s.text.slice((at - 1) * PART, at * PART)}${log}`;
   }
 
   async currentUrl(): Promise<string> {

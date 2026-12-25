@@ -262,3 +262,11 @@ label.item { cursor: pointer; }
 #picture { align-items: center; justify-content: center; gap: 10px; padding: 20px; }
 #pictureImage { min-height: 0; max-width: 100%; max-height: calc(100% - 40px); object-fit: contain; background: repeating-conic-gradient(#2a2e37 0 25%, #20242b 0 50%) 0 0 / 16px 16px; }
 #pictureAbout { margin: 0; }
+#screens { flex: 1; min-height: 0; display: flex; }
+#terminalTabs { display: flex; min-width: 0; overflow-x: auto; }
+#terminalTabs::-webkit-scrollbar { height: 0; }
+.terminal-tab { display: flex; align-items: center; flex: none; border-radius: 6px; }
+.terminal-tab.active { background: var(--raised); }
+.terminal-tab.active button { color: var(--text) !important; }
+.terminal-tab .close { padding: 3px 8px 3px 0; }
+.rename { width: 130px; padding: 0 4px !important; color: var(--text); }

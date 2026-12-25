@@ -13,7 +13,7 @@ import { resolveInside } from "../src/tools.ts";
 import { parseServers, splitCommand } from "../src/mcp.ts";
 import { runCommand } from "../src/run.ts";
 import { Session, type Status } from "../src/session.ts";
-import { Pane } from "./browser.ts";
+import { Panes } from "./browser.ts";
 import { type TerminalId, Terminals } from "./terminal.ts";
 
 const here = import.meta.dirname;
@@ -21,7 +21,7 @@ const mac = process.platform === "darwin";
 let win: BrowserWindow | null = null;
 let session: Session | null = null;
 let terminals: Terminals | null = null;
-let pane: Pane | null = null;
+let panes: Panes | null = null;
 let watcher: FSWatcher | null = null;
 let unsavedCount = 0;
 
@@ -69,17 +69,17 @@ function openFolder(dir: string) {
     return;
   }
   session?.close();
-  pane?.close();
+  panes?.close();
   watcher?.close();
   unsavedCount = 0;
   const send = (e: any) => {
     if (e.type === "status" && session?.root === e.status.root) follow(e.status);
     if (win && !win.isDestroyed()) win.webContents.send("event", e);
   };
-  const page = (pane = new Pane(win!, send));
+  const tabs = (panes = new Panes(win!, send));
   let next: Session;
   try {
-    next = new Session(root, loadConfig(), send, page.connect);
+    next = new Session(root, loadConfig(), send, tabs);
   } catch (e) {
     dialog.showErrorBox("Could not open the folder", (e as Error).message);
     return;
@@ -148,9 +148,9 @@ function buildMenu() {
       { role: "editMenu" },
       {
         label: "View",
-        submenu: [cmd("Changes and Checkpoints", "CmdOrCtrl+Shift+G", "git"), cmd("Toggle File Tree", "CmdOrCtrl+B", "toggleTree"), cmd("Swap Files and Chat Sides", undefined, "swapSides"), cmd("Search in Project", "CmdOrCtrl+Shift+F", "find"), cmd("Browser", "CmdOrCtrl+Shift+B", "browser"), cmd("Quick Edit", "CmdOrCtrl+K", "quickEdit"), cmd("Focus Chat", "CmdOrCtrl+L", "focusChat"), cmd("Ask About Selection", "CmdOrCtrl+Shift+L", "askSelection"), sepr, { role: "zoomIn" }, { role: "zoomOut" }, { role: "resetZoom" }, sepr, { role: "togglefullscreen" }, { role: "toggleDevTools" }],
+        submenu: [cmd("Changes and Checkpoints", "CmdOrCtrl+Shift+G", "git"), cmd("Toggle File Tree", "CmdOrCtrl+B", "toggleTree"), cmd("Swap Files and Chat Sides", undefined, "swapSides"), cmd("Search in Project", "CmdOrCtrl+Shift+F", "find"), cmd("Browser", "CmdOrCtrl+Shift+B", "browser"), cmd("New Browser Tab", "CmdOrCtrl+T", "newBrowserTab"), cmd("Quick Edit", "CmdOrCtrl+K", "quickEdit"), cmd("Focus Chat", "CmdOrCtrl+L", "focusChat"), cmd("Ask About Selection", "CmdOrCtrl+Shift+L", "askSelection"), sepr, { role: "zoomIn" }, { role: "zoomOut" }, { role: "resetZoom" }, sepr, { role: "togglefullscreen" }, { role: "toggleDevTools" }],
       },
-      { label: "Run", submenu: [cmd("Run File", "F5", "runFile"), cmd("Stop Run", "Shift+F5", "stopRun"), sepr, cmd("Toggle Terminal", "Ctrl+`", "toggleTerminal")] },
+      { label: "Run", submenu: [cmd("Run File", "F5", "runFile"), cmd("Stop Run", "Shift+F5", "stopRun"), sepr, cmd("Toggle Terminal", "Ctrl+`", "toggleTerminal"), cmd("New Terminal", "Ctrl+Shift+`", "newTerminal")] },
       { label: "Chat", submenu: [cmd("New Chat", "CmdOrCtrl+Shift+N", "newChat"), cmd("Conversation History…", "CmdOrCtrl+Shift+H", "history"), cmd("Compact Conversation", undefined, "compact"), cmd("Compare Models…", "CmdOrCtrl+Shift+M", "compare"), sepr, cmd("Undo Last Changes", undefined, "undoTurn"), cmd("Stop", undefined, "stop")] },
       { role: "windowMenu" },
       ...(mac ? [] : [{ label: "Help", submenu: [{ role: "about" }] } as MenuItemConstructorOptions]),
@@ -162,7 +162,10 @@ const need = () => {
   if (!session) throw new Error("No folder is open.");
   return session;
 };
-const terminalId = (id: unknown): TerminalId => (id === "run" ? "run" : "shell");
+const terminalId = (id: unknown): TerminalId => {
+  if (id !== "run" && !/^t\d{1,6}$/.test(String(id))) throw new Error("There is no such terminal.");
+  return id as TerminalId;
+};
 const handlers: Record<string, (...args: any[]) => unknown> = {
   chooseFolder,
   read: (path) => need().readFile(String(path)),
@@ -183,10 +186,11 @@ const handlers: Record<string, (...args: any[]) => unknown> = {
   undoTurn: () => need().undo(),
   thinking: (on) => need().setThinking(on === true),
   allowAll: (on) => need().setAllowAll(on === true),
-  terminalStart: () => (need(), terminals!.start("shell")),
+  terminalStart: (id) => (need(), terminals!.start(terminalId(id))),
+  terminalBusy: (id) => terminals?.busy(terminalId(id)) ?? false,
   terminalWrite: (id, data) => terminals?.write(terminalId(id), String(data)),
   terminalResize: (cols, rows) => terminals?.resize(Number(cols), Number(rows)),
-  terminalStop: () => terminals?.stop("run"),
+  terminalStop: (id) => terminals?.stop(terminalId(id)),
   /** Returns the command that was started, or null when the file was opened in the default browser instead. */
   runFile: async (path) => {
     const abs = resolveInside(need().root, String(path));
@@ -219,13 +223,15 @@ const handlers: Record<string, (...args: any[]) => unknown> = {
   stopQuickEdit: () => session?.stopQuickEdit(),
   readDocument: (name, bytes) => readDocument(String(name), new Uint8Array(bytes)),
   picture: (path) => need().readPicture(String(path)),
-  browserGo: (url) => (need(), pane!.go(String(url))),
-  browserDo: (action) => {
-    if (action !== "outside") return pane?.act(String(action));
-    const url = pane?.url() ?? "";
+  browserNew: () => (need(), panes!.open()),
+  browserGo: (id, url) => panes?.go(Number(id), String(url)),
+  browserName: (id, name) => panes?.rename(Number(id), String(name)),
+  browserDo: (id, action) => {
+    if (action !== "outside") return panes?.act(Number(id), String(action));
+    const url = panes?.url(Number(id)) ?? "";
     if (/^https?:/i.test(url)) void shell.openExternal(url);
   },
-  browserPlace: (box) => pane?.place(box ? { x: Number(box.x), y: Number(box.y), width: Number(box.width), height: Number(box.height) } : null),
+  browserPlace: (id, box) => panes?.place(Number(id), box ? { x: Number(box.x), y: Number(box.y), width: Number(box.width), height: Number(box.height) } : null),
   runTests: (ids, canRead) => need().runTests((ids as unknown[]).map(String), canRead === true),
   findModels: (q) => need().findModels(String(q)),
   modelVersions: (id) => need().modelVersions(String(id)),
@@ -323,8 +329,8 @@ async function createWindow() {
     session = null;
     terminals?.close();
     watcher?.close();
-    pane?.close();
-    pane = null;
+    panes?.close();
+    panes = null;
   });
   await win.loadURL("app://locode/index.html");
   const arg = process.argv.slice(app.isPackaged ? 1 : 2).find((a) => !a.startsWith("-"));

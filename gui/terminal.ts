@@ -1,11 +1,12 @@
 import { type IPty, spawn } from "node-pty";
 
-export type TerminalId = "shell" | "run";
+/** "run" shows started files. The others are shells, called t1, t2 and so on. */
+export type TerminalId = "run" | `t${number}`;
 export type TerminalEvent = { type: "terminal"; id: TerminalId; data: string } | { type: "terminalExit"; id: TerminalId; code: number };
 
 const windows = process.platform === "win32";
 
-/** An interactive shell, and a second terminal that is started afresh for every run. */
+/** Interactive shells, and a terminal that is started afresh for every run. */
 export class Terminals {
   private open = new Map<TerminalId, IPty>();
   private size = { cols: 80, rows: 12 };
@@ -18,7 +19,8 @@ export class Terminals {
   }
 
   start(id: TerminalId, command?: string) {
-    if (id === "shell" && this.open.has(id)) return;
+    if (id !== "run" && this.open.has(id)) return;
+    if (this.open.size >= 30) throw new Error("Too many terminals are open. Close one first.");
     this.stop(id);
     const shell = windows ? "powershell.exe" : process.env.SHELL || "/bin/sh";
     const args = windows ? ["-NoLogo", ...(command ? ["-Command", command] : [])] : command ? ["-c", command] : ["-l"];
@@ -53,8 +55,14 @@ export class Terminals {
     } catch {}
   }
 
+  /** Whether something other than the shell runs in it. Windows does not tell, so there it may be. */
+  busy(id: TerminalId): boolean {
+    const pty = this.open.get(id);
+    if (!pty) return false;
+    return windows || pty.process.split("/").pop()!.replace(/^-/, "") !== (process.env.SHELL || "/bin/sh").split("/").pop();
+  }
+
   close() {
-    this.stop("shell");
-    this.stop("run");
+    for (const id of [...this.open.keys()]) this.stop(id);
   }
 }

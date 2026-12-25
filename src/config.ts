@@ -51,6 +51,8 @@ export type Config = {
   scores: Record<string, Score>;
   /** What the model may do in the browser without asking: nothing, open pages, or also click and type. */
   browserAuto: "ask" | "open" | "all";
+  /** "all" runs the commands of the model without asking, in every project. */
+  commandAuto: "ask" | "all";
   /** Limits for commands the model runs. Works on macOS only. */
   sandbox: SandboxMode;
   /** Blocks online models, web pages, MCP servers and everything else that leaves this computer or its network. */
@@ -93,6 +95,7 @@ const defaults: Config = {
   profiles: {},
   scores: {},
   browserAuto: "open",
+  commandAuto: "ask",
   sandbox: "off",
   offline: false,
   notify: true,

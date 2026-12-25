@@ -4,7 +4,7 @@ import { totalmem } from "node:os";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { Agent, type AgentEvents } from "./agent.ts";
 import { ActivityLog } from "./activity.ts";
-import { Browser, type Connect } from "./browser.ts";
+import { Browser, type Tabs } from "./browser.ts";
 import { suggestCheck } from "./check.ts";
 import { type Checkpoint, Checkpoints } from "./checkpoints.ts";
 import { compare, type CompareRun, type Contestant, READ_ONLY, type Task } from "./compare.ts";
@@ -66,7 +66,7 @@ export type Status = {
   usage: Usage;
 };
 export type Extensions = { commands: { name: string; description: string }[]; servers: ServerInfo[]; plugins: { name: string; description: string; version: string; enabled: boolean; summary: string; problem: string }[] };
-export type SettingsView = Pick<Config, "contextLimit" | "maxSteps" | "autoCompact" | "autocomplete" | "backupDir" | "chatUrls" | "modelDirs" | "prompts" | "activePrompt" | "browserAuto" | "sandbox" | "notify" | "checkUpdates" | "roles" | "tests"> & { usage: { key: string; usage: Usage }[];  sandboxAvailable: boolean; project: { check: string; checkOn: boolean; scope: string; rules: number }; googleDrive: string[]; conversationsDir: string; services: { name: string; url: string; models: string[]; hasKey: boolean }[]; profiles: Record<string, Profile>; current: string };
+export type SettingsView = Pick<Config, "contextLimit" | "maxSteps" | "autoCompact" | "autocomplete" | "backupDir" | "chatUrls" | "modelDirs" | "prompts" | "activePrompt" | "browserAuto" | "commandAuto" | "sandbox" | "notify" | "checkUpdates" | "roles" | "tests"> & { usage: { key: string; usage: Usage }[];  sandboxAvailable: boolean; project: { commands: boolean; check: string; checkOn: boolean; scope: string; rules: number }; googleDrive: string[]; conversationsDir: string; services: { name: string; url: string; models: string[]; hasKey: boolean }[]; profiles: Record<string, Profile>; current: string };
 export type SessionEvent =
   | { type: "entry"; entry: Entry }
   | { type: "entries"; entries: Entry[] }
@@ -119,7 +119,7 @@ export class Session {
   private allowed = new Set<string>();
   private allowAll = false;
   /** Choices for this project that stay on this computer. */
-  private choices: { allowAll?: boolean; imported?: boolean; allowedServers?: string[]; serviceModel?: string; planFirst?: boolean; check?: string; checkOff?: boolean; checkAllowed?: string } = {};
+  private choices: { allowAll?: boolean; imported?: boolean; allowedServers?: string[]; serviceModel?: string; planFirst?: boolean; check?: string; checkOff?: boolean; checkAllowed?: string; /** Commands run without asking in this project. */ commands?: boolean } = {};
   private store: Conversations;
   private conversation = newConversation();
   private backupState = "";
@@ -149,12 +149,12 @@ export class Session {
   private entryTimers = new Map<number, NodeJS.Timeout>();
   private closed = false;
 
-  constructor(root: string, cfg: Config, emit: (e: SessionEvent) => void, connect: Connect | null = null) {
+  constructor(root: string, cfg: Config, emit: (e: SessionEvent) => void, tabs: Tabs | null = null) {
     this.root = root;
     this.cfg = { ...cfg };
     this.emit = (e) => this.closed || emit(e);
     this.servers = new Servers(this.cfg);
-    this.browser = new Browser(cfg.headlessBrowser, connect);
+    this.browser = new Browser(cfg.headlessBrowser, tabs);
     this.index = new CodeIndex(root, join(cacheDir(root), "index.db"));
     this.index.onStatus = () => this.status();
     this.store = new Conversations(root);
@@ -435,8 +435,8 @@ export class Session {
   // ---- settings ----
 
   settings(): SettingsView {
-    const { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, browserAuto, sandbox, notify, checkUpdates, roles, tests } = this.cfg;
-    return { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, browserAuto, sandbox, notify, checkUpdates, roles, tests, usage: monthUsage(), sandboxAvailable, project: { check: this.choices.check ?? suggestCheck(this.root), checkOn: !this.choices.checkOff, scope: this.scopeText(), rules: parseScope(this.scopeText()).rules.length }, googleDrive: googleDriveFolders(), conversationsDir: join(this.root, ".locode", "conversations"), // The keys stay out of the window.
+    const { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, browserAuto, commandAuto, sandbox, notify, checkUpdates, roles, tests } = this.cfg;
+    return { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, browserAuto, commandAuto, sandbox, notify, checkUpdates, roles, tests, usage: monthUsage(), sandboxAvailable, project: { commands: !!this.choices.commands, check: this.choices.check ?? suggestCheck(this.root), checkOn: !this.choices.checkOff, scope: this.scopeText(), rules: parseScope(this.scopeText()).rules.length }, googleDrive: googleDriveFolders(), conversationsDir: join(this.root, ".locode", "conversations"), // The keys stay out of the window.
       services: this.cfg.services.map((s) => ({ name: s.name, url: s.url, models: s.models.map((m) => m.id), hasKey: !!s.key })), profiles: this.cfg.profiles, current: this.agent ? keyOf(this.agent.backend) : "" };
   }
 
@@ -498,6 +498,7 @@ export class Session {
       if (!list.includes(v as T)) throw new Error("This choice is not available.");
       return v as T;
     };
+    if ("commandAuto" in patch) next.commandAuto = oneOf(patch.commandAuto, ["ask", "all"] as const);
     if ("browserAuto" in patch) next.browserAuto = oneOf(patch.browserAuto, ["ask", "open", "all"] as const);
     if ("sandbox" in patch) next.sandbox = oneOf(patch.sandbox, ["off", "files", "local"] as const);
     if ("activePrompt" in patch) next.activePrompt = String(patch.activePrompt);
@@ -805,8 +806,9 @@ export class Session {
     if (request.kind === "browser" && this.cfg.offline && !isPrivate(request.origin)) return Promise.resolve({ ok: false, reason: "Offline mode is on, so only pages on this computer or network can be opened." });
     const outside = request.kind === "edit" || request.kind === "plan" ? [] : outsideScope(request.kind === "browser" ? request.origin : approvalText(request), parseScope(this.scopeText()));
     const browsing = request.kind === "browser" && (this.cfg.browserAuto === "all" || (this.cfg.browserAuto === "open" && request.opens));
+    const command = request.kind === "command" && (this.cfg.commandAuto === "all" || !!this.choices.commands);
     // A plan is a question to the user, and leaving the scope always needs a person to agree.
-    if (!outside.length && request.kind !== "plan" && (this.allowAll || browsing || this.allowed.has(approvalKey(request)))) {
+    if (!outside.length && request.kind !== "plan" && (this.allowAll || browsing || command || this.allowed.has(approvalKey(request)))) {
       this.permission = "Automatic";
       return Promise.resolve({ ok: true });
     }
@@ -830,7 +832,11 @@ export class Session {
 
   decide(id: number, ok: boolean, always: boolean, reason?: string) {
     if (this.approval?.id !== id) return;
-    if (ok && always) this.allowed.add(approvalKey(this.approval.request));
+    if (ok && always && this.approval.request.kind === "command") {
+      // Small models rarely write the same command twice, so allowing only this one would not help.
+      this.choices.commands = true;
+      this.saveChoices();
+    } else if (ok && always) this.allowed.add(approvalKey(this.approval.request));
     this.answer(ok, reason);
   }
 
@@ -877,7 +883,8 @@ export class Session {
     return [`Scope of this project, set by the user:`, rules.length ? `The user is authorized to test and connect to these systems: ${rules.join(", ")}. Do not contact any other system without asking.` : "", notes].filter(Boolean).join("\n");
   }
 
-  changeProject(patch: { check?: unknown; checkOn?: unknown; scope?: unknown }) {
+  changeProject(patch: { commands?: unknown; check?: unknown; checkOn?: unknown; scope?: unknown }) {
+    if (typeof patch.commands === "boolean") this.choices.commands = patch.commands || undefined;
     if (typeof patch.check === "string") this.choices.check = patch.check.trim() || undefined;
     // Someone who types a command here has agreed to it.
     if (typeof patch.check === "string") this.choices.checkAllowed = this.choices.check;
@@ -1072,6 +1079,7 @@ export class Session {
       run_command: `Run ${a.command}`,
       browser_open: `Open ${a.url}`,
       browser_read: `Read page${a.part > 1 ? `, part ${a.part}` : ""}`,
+      browser_tabs: a.tab ? `Go to tab ${a.tab}` : "List tabs",
       browser_back: "Go back",
       browser_screenshot: "Look at page",
       browser_click: `Click element ${a.element}`,
@@ -1145,6 +1153,7 @@ export class Session {
       this.changed(sent);
     }
     this.save();
+    this.browser.follow();
     const edits: (typeof this.undoSteps)[number] = new Map();
     let reply: Entry | null = null;
     let tool: Entry | null = null;

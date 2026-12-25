@@ -312,7 +312,7 @@ export class App {
   }
 
   private approve(req: Approval): Promise<{ ok: boolean; reason?: string }> {
-    if (this.allowed.has(approvalKey(req)) || (req.kind === "browser" && (this.cfg.browserAuto === "all" || (this.cfg.browserAuto === "open" && req.opens)))) return Promise.resolve({ ok: true });
+    if (this.allowed.has(approvalKey(req)) || (req.kind === "command" && this.cfg.commandAuto === "all") || (req.kind === "browser" && (this.cfg.browserAuto === "all" || (this.cfg.browserAuto === "open" && req.opens)))) return Promise.resolve({ ok: true });
     return new Promise((resolve) => {
       this.approval = { req, resolve, scroll: 0, shownAt: Date.now() };
       this.write("\x07");
@@ -339,6 +339,7 @@ export class App {
       run_command: `Run ${a.command}`,
       browser_open: `Open ${a.url}`,
       browser_read: "Read page",
+      browser_tabs: "List tabs",
       browser_back: "Go back",
       browser_screenshot: "Look at page",
       browser_click: `Click element ${a.element}`,

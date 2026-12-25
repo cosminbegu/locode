@@ -117,15 +117,52 @@ async function openFile(path: string) {
 }
 
 const PICTURE = /\.(png|jpe?g|gif|webp|bmp|ico|avif)$/i;
-/** What covers the editor: the browser, a picture by its path, or nothing. */
+/** Lets the user type a new name in place of a label. Lists are not redrawn meanwhile, because that would remove the field. */
+let renaming = false;
+function rename(label: HTMLElement, now: string, done: (name: string) => void, redraw: () => void) {
+  if (renaming) return;
+  renaming = true;
+  const field = el("input", "rename") as HTMLInputElement;
+  field.value = now;
+  field.maxLength = 60;
+  field.setAttribute("aria-label", "New name");
+  let open = true;
+  const end = (keep: boolean) => {
+    if (!open) return;
+    open = renaming = false;
+    if (keep && field.value.trim() !== now) done(field.value.trim());
+    redraw();
+  };
+  field.onkeydown = (e) => {
+    e.stopPropagation();
+    if (e.isComposing) return;
+    if (e.key === "Enter") end(true);
+    if (e.key === "Escape") end(false);
+  };
+  // The field lies in a button, which must not react to clicks and spaces meant for the field.
+  for (const type of ["keyup", "click", "dblclick"])
+    field.addEventListener(type, (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+  field.onblur = () => end(true);
+  label.replaceWith(field);
+  field.focus();
+  field.select();
+}
+
+/** What covers the editor: a browser tab as "browser:<number>", a picture by its path, or nothing. */
 let view = "";
 let pictures: string[] = [];
+const webs = new Map<number, PaneState>();
+/** The browser tab that was shown last. */
 let web: PaneState | null = null;
+const webId = (v: string) => Number(v.match(/^browser:(\d+)$/)?.[1] ?? 0);
 
 function setView(v: string) {
   view = v;
-  $("browser").hidden = v !== "browser";
-  $("picture").hidden = !v || v === "browser";
+  $("browser").hidden = !webId(v);
+  $("picture").hidden = !v || !!webId(v);
   if (v) closeQuick(true);
   $("quickButton").hidden = !!v || !active;
   $("run").hidden = !!v || !active || !RUNNABLE.test(active.path);
@@ -152,25 +189,25 @@ async function showPicture(path: string) {
 }
 
 function closeView(v: string) {
-  if (v === "browser") {
-    web = null;
-    run(call("browserDo", "close"));
-  } else pictures = pictures.filter((p) => p !== v);
+  const id = webId(v);
+  if (id) return run(call("browserDo", id, "close"));
+  pictures = pictures.filter((p) => p !== v);
   setView(view === v ? "" : view);
 }
 
-function showBrowser() {
-  if (!root) return toast("Open a folder first.");
-  web ??= { type: "browser", open: false, url: "", title: "", loading: false, back: false, forward: false, busy: false, reveal: false, error: "" };
-  setView("browser");
+function showBrowser(id: number) {
+  web = webs.get(id)!;
+  setView(`browser:${id}`);
   drawBrowser();
   placeBrowser();
 }
 
+let urlOf = 0;
 function drawBrowser() {
   if (!web) return;
   const url = $<HTMLInputElement>("browserUrl");
-  if (document.activeElement !== url) url.value = web.url;
+  if (document.activeElement !== url || urlOf !== web.id) url.value = web.url;
+  urlOf = web.id;
   $<HTMLButtonElement>("browserBack").disabled = !web.back;
   $<HTMLButtonElement>("browserForward").disabled = !web.forward;
   $<HTMLButtonElement>("browserReload").disabled = $<HTMLButtonElement>("browserOutside").disabled = !web.url;
@@ -187,18 +224,18 @@ function placeBrowser() {
   placing = true;
   const step = () => {
     let box: { x: number; y: number; width: number; height: number } | null = null;
-    if (view === "browser" && web?.open && web.url) {
+    if (webId(view) && web?.url) {
       const r = $("browserPage").getBoundingClientRect();
       const free = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 3);
       const note = $("toast").hidden ? r.bottom : Math.min(r.bottom, $("toast").getBoundingClientRect().top - 6);
       if (free && $("browserPage").contains(free) && !document.querySelector(".split.active, dialog[open]")) box = { x: r.x, y: r.y, width: r.width, height: note - r.y };
     }
-    const now = JSON.stringify(box);
+    const now = `${web?.id} ${JSON.stringify(box)}`;
     if (now !== placed) {
       placed = now;
-      run(call("browserPlace", box));
+      if (web) run(call("browserPlace", web.id, box));
     }
-    if (view === "browser") return void requestAnimationFrame(step);
+    if (webId(view)) return void requestAnimationFrame(step);
     placing = false;
   };
   step();
@@ -209,18 +246,29 @@ $("browserBar").onsubmit = (e) => {
   const url = $<HTMLInputElement>("browserUrl");
   const typed = url.value;
   url.blur();
-  run(call("browserGo", typed));
+  if (web) run(call("browserGo", web.id, typed));
 };
 $("browserUrl").onfocus = () => $<HTMLInputElement>("browserUrl").select();
-$("browserBack").onclick = () => run(call("browserDo", "back"));
-$("browserForward").onclick = () => run(call("browserDo", "forward"));
-$("browserReload").onclick = () => run(call("browserDo", web?.loading ? "stop" : "reload"));
-$("browserOutside").onclick = () => run(call("browserDo", "outside"));
-/** Only when the user asks for it. A page the model opens must not take the keyboard. */
+$("browserBack").onclick = () => run(call("browserDo", web?.id, "back"));
+$("browserForward").onclick = () => run(call("browserDo", web?.id, "forward"));
+$("browserReload").onclick = () => run(call("browserDo", web?.id, web?.loading ? "stop" : "reload"));
+$("browserOutside").onclick = () => run(call("browserDo", web?.id, "outside"));
+/** Goes to the browser tab shown last, or makes the first one. */
 function openBrowser() {
-  showBrowser();
-  if (web && !web.url) $("browserUrl").focus();
+  if (!root) return toast("Open a folder first.");
+  const id = web?.id ?? [...webs.keys()].at(-1);
+  if (!id) return newBrowserTab();
+  showBrowser(id);
+  if (!web!.url) $("browserUrl").focus();
 }
+/** The keyboard goes to the address bar only when the user made the tab, not when the model did. */
+let wantsTab = false;
+function newBrowserTab() {
+  if (!root) return toast("Open a folder first.");
+  wantsTab = true;
+  run(call("browserNew").finally(() => (wantsTab = false)));
+}
+$("browserNew").onclick = () => newBrowserTab();
 $("browserButton").onclick = () => openBrowser();
 
 function activate(t: Tab | null) {
@@ -245,6 +293,7 @@ let reportedUnsaved = 0;
 function drawTabs() {
   const count = tabs.filter(isDirty).length;
   if (count !== reportedUnsaved) run(call("unsavedCount", (reportedUnsaved = count)));
+  if (renaming) return;
   $("tabs").replaceChildren(
     ...tabs.map((t) => {
       const box = el("div", `tab${t === active && !view ? " active" : ""}`);
@@ -259,14 +308,19 @@ function drawTabs() {
       box.append(name, close);
       return box;
     }),
-    ...[...pictures, ...(web ? ["browser"] : [])].map((v) => {
-      const page = v === "browser";
-      const box = el("div", `tab${v === view ? " active" : ""}${page && web!.busy ? " busy" : ""}`);
+    ...[...pictures, ...[...webs.keys()].map((id) => `browser:${id}`)].map((v) => {
+      const page = webs.get(webId(v));
+      const box = el("div", `tab${v === view ? " active" : ""}${page?.busy ? " busy" : ""}`);
       const name = el("button");
-      const label = page ? (web!.title || "Browser").slice(0, 30) : v.split("/").pop()!;
-      name.append(icon(page ? "page.url" : v), el("span", "", label));
-      name.title = page ? web!.url || "Browser" : v;
-      name.onclick = () => (page ? showBrowser() : run(showPicture(v)));
+      const label = page ? page.name || (page.title || page.url || "New tab").slice(0, 30) : v.split("/").pop()!;
+      const text = el("span", "", label);
+      name.append(icon(page ? "page.url" : v), text);
+      name.title = page ? `${page.title || "Browser"}\n${page.url}\nDouble-click to rename` : v;
+      name.onclick = () => {
+        if (!page) run(showPicture(v));
+        else if (v !== view) showBrowser(page.id);
+      };
+      if (page) name.ondblclick = () => rename(name.querySelector("span")!, page.name || label, (n) => run(call("browserName", page.id, n)), drawTabs);
       box.onauxclick = (e) => void (e.button === 1 && closeView(v));
       const close = el("button", "close", "×");
       close.setAttribute("aria-label", `Close ${label}`);
@@ -520,7 +574,7 @@ function drawTree() {
   const rows: HTMLElement[] = [];
   const add = (label: string, path: string, depth: number, dir: boolean) => {
     const open = expanded.has(path);
-    const row = el("button", `row${dir ? " dir" : ""}${(dir ? path === selected : path === (view && view !== "browser" ? view : active?.path)) ? " active" : ""}`);
+    const row = el("button", `row${dir ? " dir" : ""}${(dir ? path === selected : path === (view && !webId(view) ? view : active?.path)) ? " active" : ""}`);
     row.style.paddingLeft = `${10 + depth * 13}px`;
     row.append(el("span", "icon", dir ? (open ? "▾" : "▸") : ""), icon(path, dir, open), el("span", "", label));
     row.setAttribute("role", "treeitem");
@@ -1009,53 +1063,148 @@ $("form").onsubmit = (e) => (e.preventDefault(), run(submit()));
 
 // ---- terminal ----
 
-const screens = Object.fromEntries(
-  (["shell", "run"] as const).map((id) => {
-    const term = new Terminal({ fontSize: 12, fontFamily: getComputedStyle(document.documentElement).getPropertyValue("--mono"), cursorBlink: true, scrollback: 5000, theme: { background: "#16181d", foreground: "#d7dae0", cursor: "#7aa2f7", selectionBackground: "#2b3854" } });
-    const fit = new FitAddon();
-    term.loadAddon(fit);
-    term.open($(`${id}Screen`));
-    return [id, { term, fit, live: false }];
-  }),
-) as Record<TerminalId, { term: Terminal; fit: FitAddon; live: boolean }>;
-let screen: TerminalId = "shell";
+type Screen = { id: TerminalId; name: string; term: Terminal; fit: FitAddon; box: HTMLElement; live: boolean };
+const screens = new Map<TerminalId, Screen>();
+let screen: TerminalId = "t1";
+let lastTerminal = 0;
+
+function addScreen(id: TerminalId, name: string): Screen {
+  const term = new Terminal({ fontSize: 12, fontFamily: getComputedStyle(document.documentElement).getPropertyValue("--mono"), cursorBlink: true, scrollback: 5000, theme: { background: "#16181d", foreground: "#d7dae0", cursor: "#7aa2f7", selectionBackground: "#2b3854" } });
+  const fit = new FitAddon();
+  term.loadAddon(fit);
+  const box = el("div", "screen");
+  box.hidden = true;
+  $("screens").append(box);
+  term.open(box);
+  const s: Screen = { id, name, term, fit, box, live: false };
+  screens.set(id, s);
+  term.onData((data) => {
+    if (s.live) run(call("terminalWrite", id, data));
+    else if (id !== "run" && data === "\r") run(startShell(s));
+  });
+  term.attachCustomKeyEventHandler((e) => {
+    if (e.ctrlKey && (e.key === "`" || e.key === "~")) return false;
+    // Ctrl+C copies when text is selected, as in other Windows terminals.
+    const key = e.key.toLowerCase();
+    if (mac || !e.ctrlKey || (key !== "c" && key !== "v")) return true;
+    if (key === "v") return false;
+    if (!term.hasSelection()) return true;
+    if (e.type === "keydown") {
+      document.execCommand("copy");
+      term.clearSelection();
+    }
+    return false;
+  });
+  return s;
+}
+
+const shells = () => [...screens.values()].filter((s) => s.id !== "run");
+/** The names come back the next time the project is opened. What ran in the terminals does not. */
+const keepNames = () => localStorage.setItem(`terminals:${root}`, JSON.stringify(shells().map((s) => s.name)));
+
+function resetTerminals() {
+  for (const s of screens.values()) {
+    s.term.dispose();
+    s.box.remove();
+  }
+  screens.clear();
+  let names: unknown = null;
+  try {
+    names = JSON.parse(localStorage.getItem(`terminals:${root}`) ?? "null");
+  } catch {}
+  for (const n of Array.isArray(names) && names.length ? names.slice(0, 20) : ["Terminal"]) addScreen(`t${++lastTerminal}`, String(n));
+  screen = shells()[0].id;
+}
+
+function newTerminal() {
+  if (!root) return toast("Open a folder first.");
+  if (shells().length >= 20) return toast("There are 20 terminals open. Close one first.");
+  const used = new Set(shells().map((s) => s.name));
+  let name = "Terminal";
+  for (let i = 2; used.has(name); i++) name = `Terminal ${i}`;
+  const s = addScreen(`t${++lastTerminal}`, name);
+  keepNames();
+  showTerminal(s.id);
+}
+
+async function closeTerminal(s: Screen) {
+  if (s.live && (await call<boolean>("terminalBusy", s.id)) && !confirm(`Close ${s.name}? What runs in it will be stopped.`)) return;
+  if (!screens.has(s.id)) return;
+  const all = [...screens.keys()];
+  const next = all[all.indexOf(s.id) + 1] ?? all[all.indexOf(s.id) - 1];
+  if (s.live) run(call("terminalStop", s.id));
+  screens.delete(s.id);
+  s.term.dispose();
+  s.box.remove();
+  if (s.id !== "run") keepNames();
+  if (s.id !== screen) return drawTerminal();
+  if (next) return showTerminal(next);
+  hideTerminal();
+  drawTerminal();
+}
 
 function fitTerminal() {
   if ($("terminal").hidden) return;
-  const { term, fit } = screens[screen];
+  const now = screens.get(screen);
+  if (!now) return;
+  const { term, fit } = now;
   fit.fit();
-  const other = screens[screen === "shell" ? "run" : "shell"].term;
-  if (other.cols !== term.cols || other.rows !== term.rows) other.resize(term.cols, term.rows);
+  for (const { term: other } of screens.values()) if (other.cols !== term.cols || other.rows !== term.rows) other.resize(term.cols, term.rows);
   run(call("terminalResize", term.cols, term.rows));
 }
 new ResizeObserver(fitTerminal).observe($("terminal"));
 
 function drawTerminal() {
-  $("shellScreen").hidden = screen !== "shell";
-  $("runScreen").hidden = screen !== "run";
-  $("showShell").classList.toggle("active", screen === "shell");
-  $("showRun").classList.toggle("active", screen === "run");
-  $("stopRun").hidden = !screens.run.live;
+  for (const s of screens.values()) s.box.hidden = s.id !== screen;
+  $("stopRun").hidden = screen !== "run" || !screens.get("run")?.live;
+  if (renaming) return;
+  $("terminalTabs").replaceChildren(
+    ...[...screens.values()].map((s) => {
+      const box = el("div", `terminal-tab${s.id === screen ? " active" : ""}`);
+      const name = el("button");
+      name.append(el("span", "", s.name));
+      name.onclick = () => {
+        if (s.id !== screen) showTerminal(s.id);
+      };
+      if (s.id !== "run") {
+        name.title = "Double-click to rename";
+        name.ondblclick = () =>
+          rename(name.querySelector("span")!, s.name, (n) => {
+            if (!n) return;
+            s.name = n;
+            keepNames();
+          }, drawTerminal);
+      }
+      box.onauxclick = (e) => void (e.button === 1 && run(closeTerminal(s)));
+      const close = el("button", "close", "×");
+      close.setAttribute("aria-label", `Close ${s.name}`);
+      close.onclick = () => run(closeTerminal(s));
+      box.append(name, close);
+      return box;
+    }),
+  );
 }
 
-async function startShell() {
-  if (screens.shell.live) return;
-  screens.shell.live = true;
-  screens.shell.term.reset();
-  await call("terminalStart").catch((e) => {
-    screens.shell.live = false;
+async function startShell(s: Screen) {
+  if (s.live) return;
+  s.live = true;
+  s.term.reset();
+  await call("terminalStart", s.id).catch((e) => {
+    s.live = false;
     throw e;
   });
 }
 
 function showTerminal(id: TerminalId) {
   if (!root) return toast("Open a folder first.");
-  screen = id;
+  const s = screens.get(id) ?? shells()[0];
+  if (!s) return newTerminal();
+  screen = s.id;
   $("terminal").hidden = $("terminalSplit").hidden = false;
   drawTerminal();
   fitTerminal();
-  screens[id].term.focus();
-  if (id === "shell") run(startShell());
+  s.term.focus();
+  if (s.id !== "run") run(startShell(s));
 }
 
 function hideTerminal() {
@@ -1063,29 +1212,9 @@ function hideTerminal() {
   editor.focus();
 }
 
-for (const id of ["shell", "run"] as const) {
-  const s = screens[id];
-  s.term.onData((data) => {
-    if (s.live) run(call("terminalWrite", id, data));
-    else if (id === "shell" && data === "\r") run(startShell());
-  });
-  s.term.attachCustomKeyEventHandler((e) => {
-    if (e.ctrlKey && e.key === "`") return false;
-    // Ctrl+C copies when text is selected, as in other Windows terminals.
-    const key = e.key.toLowerCase();
-    if (mac || !e.ctrlKey || (key !== "c" && key !== "v")) return true;
-    if (key === "v") return false;
-    if (!s.term.hasSelection()) return true;
-    if (e.type === "keydown") {
-      document.execCommand("copy");
-      s.term.clearSelection();
-    }
-    return false;
-  });
-}
-
 function terminalEvent(e: TerminalEvent) {
-  const s = screens[e.id];
+  const s = screens.get(e.id);
+  if (!s) return;
   if (e.type === "terminal") return s.term.write(e.data);
   s.live = false;
   s.term.write(e.id === "run" ? `\r\n\x1b[90m[Finished with exit code ${e.code}]\x1b[0m\r\n` : "\r\n\x1b[90m[The shell ended. Press Enter to start a new one]\x1b[0m\r\n");
@@ -1093,7 +1222,9 @@ function terminalEvent(e: TerminalEvent) {
 }
 
 async function startRun(what: "runFile" | "runScript", name: string) {
-  const s = screens.run;
+  const s = screens.get("run") ?? addScreen("run", "Run");
+  const before = screen;
+  s.name = `Run: ${name.split("/").pop()}`;
   showTerminal("run");
   s.term.reset();
   s.live = true;
@@ -1101,10 +1232,9 @@ async function startRun(what: "runFile" | "runScript", name: string) {
     const command = await call<string | null>(what, name);
     if (command === null) {
       s.live = false;
+      if (before !== "run") screen = before;
       hideTerminal();
     } else {
-      $("showRun").textContent = `Run: ${name.split("/").pop()}`;
-      $("showRun").hidden = false;
       s.term.write(`\x1b[90m> ${command.replace(/[\x00-\x1f]/g, "?")}\x1b[0m\r\n`);
     }
   } catch (e) {
@@ -1133,16 +1263,16 @@ async function runActive() {
 }
 
 function stopRun() {
-  if (!screens.run.live) return;
-  run(call("terminalStop"));
-  screens.run.live = false;
-  screens.run.term.write("\r\n\x1b[90m[Stopped]\x1b[0m\r\n");
+  const s = screens.get("run");
+  if (!s?.live) return;
+  run(call("terminalStop", "run"));
+  s.live = false;
+  s.term.write("\r\n\x1b[90m[Stopped]\x1b[0m\r\n");
   drawTerminal();
 }
 
 $("run").onclick = () => run(runActive());
-$("showShell").onclick = () => showTerminal("shell");
-$("showRun").onclick = () => showTerminal("run");
+$("newTerminal").onclick = () => newTerminal();
 $("stopRun").onclick = stopRun;
 $("closeTerminal").onclick = hideTerminal;
 $("terminalButton").onclick = () => commands.toggleTerminal();
@@ -1166,7 +1296,7 @@ function showApproval(e: Extract<SessionEvent, { type: "approval" }>) {
   const q = e.request;
   reviewing = e.id;
   $("reviewTitle").textContent = q.kind === "edit" ? `Apply this change to ${q.path}?` : q.kind === "command" ? (q.why ?? "Run this command?") : q.kind === "browser" ? "Allow this browser action?" : q.kind === "plan" ? "Carry out this plan? You can edit it first." : `Allow ${q.tool} from the MCP server ${q.server}?`;
-  $("always").textContent = q.kind === "edit" ? "Allow all edits this session" : q.kind === "command" ? "Always allow this exact command" : q.kind === "browser" ? `Always allow on ${q.origin}` : "Allow this tool for this session";
+  $("always").textContent = q.kind === "edit" ? "Allow all edits this session" : q.kind === "command" ? "Allow all commands in this project" : q.kind === "browser" ? `Always allow on ${q.origin}` : "Allow this tool for this session";
   $("always").title = $("always").textContent!;
   $("always").hidden = q.kind === "plan" || !!e.outside.length || (q.kind === "command" && !!q.why);
   $("yes").textContent = q.kind === "plan" ? "Carry it out" : "Allow";
@@ -1302,6 +1432,8 @@ const commands: Record<string, () => void> = {
   save: () => run(save(active)),
   closeTab: () => (view ? closeView(view) : closeTab(active)),
   browser: () => openBrowser(),
+  newBrowserTab: () => newBrowserTab(),
+  newTerminal: () => newTerminal(),
   quickOpen: () => openPalette("Go to file", (q) => rank(q, files, 60).map((f) => ({ label: f, run: () => run(openFile(f)) }))),
   newFile: () => startCreate("file"),
   newFolder: () => startCreate("folder"),
@@ -1372,20 +1504,16 @@ bridge.onEvent((e: SessionEvent | TerminalEvent | { type: "opened"; root: string
       files = [];
       others = [];
       pictures = [];
+      webs.clear();
       web = null;
       setView("");
       emptyFolders = [];
       expanded.clear();
       selected = null;
       creating = null;
-      for (const s of Object.values(screens)) {
-        s.live = false;
-        s.term.reset();
-      }
-      screen = "shell";
-      $("showRun").hidden = true;
+      resetTerminals();
       drawTerminal();
-      if (!$("terminal").hidden) run(startShell());
+      if (!$("terminal").hidden) showTerminal(screen);
       attached = [];
       drawAttached();
       $<HTMLButtonElement>("newFile").disabled = $<HTMLButtonElement>("newFolder").disabled = false;
@@ -1423,14 +1551,26 @@ bridge.onEvent((e: SessionEvent | TerminalEvent | { type: "opened"; root: string
     case "download":
       return settings.download(e.download);
     case "browser": {
-      const before = web;
-      if (e.open) web = e;
-      else if (web?.open) web = null;
+      const before = webs.get(e.id);
       if (e.error) toast(e.error);
-      if (e.open && e.reveal && view !== "browser") return showBrowser();
-      if (!web && view === "browser") setView("");
-      else if (before?.title !== web?.title || before?.busy !== web?.busy || before?.url !== web?.url) drawTabs();
-      return drawBrowser();
+      if (e.open) webs.set(e.id, e);
+      else {
+        // The neighbour takes the place of a closed tab.
+        const ids = [...webs.keys()];
+        const next = ids[ids.indexOf(e.id) + 1] ?? ids[ids.indexOf(e.id) - 1];
+        webs.delete(e.id);
+        if (web?.id === e.id) web = next ? webs.get(next)! : null;
+        if (webId(view) === e.id) return next ? showBrowser(next) : setView("");
+        return drawTabs();
+      }
+      if (web?.id === e.id) web = e;
+      if (e.reveal) {
+        showBrowser(e.id);
+        if (wantsTab) $("browserUrl").focus();
+        return;
+      }
+      if (!before || before.title !== e.title || before.busy !== e.busy || before.url !== e.url || before.name !== e.name) drawTabs();
+      return web?.id === e.id ? drawBrowser() : undefined;
     }
     case "update":
       $("update").hidden = false;
