@@ -111,13 +111,16 @@
           <button id="attach" type="button" class="tool-button" title="Attach files, or drag them here" aria-label="Attach files">
             <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 7.5l-5.6 5.6a3.2 3.2 0 0 1-4.5-4.5l6-6a2.1 2.1 0 0 1 3 3l-5.9 5.9a1 1 0 0 1-1.5-1.5l5.2-5.2" /></svg>
           </button>
+          <button id="mic" type="button" class="tool-button">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5a2 2 0 0 0-2 2v4a2 2 0 0 0 4 0v-4a2 2 0 0 0-2-2M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.5M5.5 14.5h5" /></svg>
+          </button>
           <input id="picker" type="file" multiple hidden />
           <textarea id="input" rows="3" aria-label="Message" placeholder="Ask, or describe a change. @ adds a file, / lists commands, ! runs a shell command"></textarea>
           <button id="send" class="primary">Send</button>
         </form>
       </section>
     </main>
-    <footer id="status"><button id="terminalButton">Terminal</button><button id="browserButton" title="Open the browser">Browser</button><button id="tasksButton" title="Web tasks and scheduled tasks">Tasks</button><button id="gitButton" title="Changes and checkpoints"></button><span id="where"></span><span id="info"></span><span id="online" title="Your messages and the files the model reads are sent to this service"></span><span id="cost" title="What online models used in this conversation. An estimate from the prices in Model profiles"></span><button id="offline" aria-pressed="false"></button><button id="context" title="Summarize the conversation to free up context"></button><button id="update" hidden></button><span id="release"></span></footer>
+    <footer id="status"><button id="terminalButton">Terminal</button><button id="browserButton" title="Open the browser">Browser</button><button id="tasksButton" title="Web tasks and scheduled tasks">Tasks</button><button id="problems" title="Errors in open files"></button><button id="gitButton" title="Changes and checkpoints"></button><span id="where"></span><span id="info"></span><span id="online" title="Your messages and the files the model reads are sent to this service"></span><span id="cost" title="What online models used in this conversation. An estimate from the prices in Model profiles"></span><button id="offline" aria-pressed="false"></button><button id="context" title="Summarize the conversation to free up context"></button><button id="update" hidden></button><span id="release"></span></footer>
     <section id="settings" class="sheet" aria-label="Settings" hidden>
       <div class="page">
         <header><h1>Settings</h1><button id="closeSettings">Done</button></header>
@@ -158,6 +161,7 @@
         <div class="grid">
           <label for="setCheckOn">Check the project after the model changes files, and let it fix what it broke</label><input id="setCheckOn" type="checkbox" />
           <label for="setCheck">Command that finds mistakes</label><input id="setCheck" spellcheck="false" placeholder="None found. Example: npm run check" />
+          <label for="setMemory">Project memory. The model adds short facts here and reads them in every conversation. You can change or delete them</label><textarea id="setMemory" rows="6" maxlength="6000" spellcheck="false" placeholder="- Run the tests with npm test"></textarea>
           <label for="setScope">Systems you are authorized to test, one per line. Other lines are notes for the model</label><textarea id="setScope" rows="4" spellcheck="false" placeholder="*.example.com&#10;10.20.0.0/16&#10;Testing is allowed until 31 March"></textarea>
         </div>
         <p id="scopeState" class="hint"></p>
@@ -171,6 +175,10 @@
           <label for="setSandbox">Limits for commands the model runs</label><select id="setSandbox"><option value="off">None</option><option value="files">Can only write in this project</option><option value="local">Can only write in this project, no internet</option></select>
         </div>
         <p id="sandboxHint" class="hint"></p>
+        <h2>Voice input</h2>
+        <p>Press the microphone next to the message and speak. The text is made on this computer, and the recording is not kept.</p>
+        <div class="actions"><button id="voiceChoose" type="button">Choose speech model</button></div>
+        <p id="voiceNow" class="hint"></p>
         <h2>Download models</h2>
         <p>Finds models in the GGUF format on Hugging Face. They are saved in <code id="modelDir"></code> and then appear in the model menu.</p>
         <form id="hubForm"><label class="wide">Name of a model, or words to search for <input id="hubText" spellcheck="false" placeholder="qwen coder" /></label><button class="primary">Search</button></form>
@@ -237,6 +245,10 @@
         <form id="saveWeb" class="findrow"><input id="webName" aria-label="Name of the web task" placeholder="Name, such as morning prices" maxlength="60" spellcheck="false" /><button id="saveWebButton">Save last steps</button></form>
         <p id="webAbout" class="hint"></p>
         <div id="webList" class="list"></div>
+        <h2>Parallel tasks</h2>
+        <p>Each of these works unattended in its own copy of this project, so they do not disturb each other or your files. When one is done, look at its changes, and keep or discard them. Up to three run at the same time. A local model answers one after another, so they then take longer.</p>
+        <form id="attemptForm" class="findrow"><input id="attemptWhat" aria-label="What the model should do" placeholder="Add tests for prices.py" /><button class="primary">Start</button></form>
+        <div id="attemptList"></div>
         <h2>Sign-ins in Chrome</h2>
         <p>Normally Chrome starts empty every time. With saved sign-ins, it keeps the accounts you signed in to for this project. The model can then act in these accounts, so sign in only where you want that.</p>
         <label class="check"><input id="signIns" type="checkbox" /> Keep sign-ins for this project</label>
@@ -260,6 +272,10 @@
         <div id="runList"></div>
       </div>
     </section>
+    <dialog id="difference" aria-label="Changes">
+      <header><select id="differenceFile" aria-label="File"></select><button id="closeDifference">Done</button></header>
+      <div id="differenceView"></div>
+    </dialog>
     <section id="find" class="sheet" aria-label="Search in project" hidden>
       <div class="page">
         <header><h1>Search in project</h1><button id="closeFind">Done</button></header>

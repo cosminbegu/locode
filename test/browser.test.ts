@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { address, Browser } from "../src/browser.ts";
+import { address, Browser, foundView, pageView } from "../src/browser.ts";
 import { call, open, project } from "./helpers.ts";
 
 const site = createServer((q, r) => {
@@ -68,4 +68,11 @@ test("shows pictures from the project only", async () => {
   assert.equal(s.readPicture("a.PNG"), "data:image/png;base64,eA==");
   assert.throws(() => s.readPicture("../b.png"), /outside/);
   assert.throws(() => s.readPicture("package.json"), /not a picture/);
+});
+test("a page ends after its last part, and its source can be searched", () => {
+  const p = { title: "T", url: "http://x/", text: "a".repeat(13_000), items: ["[1] button \"Go\""] };
+  assert.match(pageView(p, 1, "browser_read"), /\[1\] button/);
+  assert.doesNotMatch(pageView(p, 3, "browser_read"), /\[1\] button/);
+  assert.throws(() => pageView(p, 4, "browser_read"), /only 3 parts/);
+  assert.match(foundView("api", JSON.stringify({ out: ["HTML: <form action=/api>"], forms: ["form  sends post to http://x/api"], scripts: [] })), /sends post to http:\/\/x\/api/);
 });

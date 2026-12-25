@@ -26,7 +26,7 @@ export async function listAll(root: string): Promise<{ files: string[]; others: 
   return { files: split(false), others: split(true) };
 }
 
-async function listPaths(root: string): Promise<string[]> {
+export async function listPaths(root: string): Promise<string[]> {
   try {
     const { stdout } = await exec("git", ["ls-files", "-co", "--exclude-standard", "-z"], { cwd: root, maxBuffer: 64 << 20 });
     const seen = [...new Set(stdout.split("\0"))].filter((f) => {

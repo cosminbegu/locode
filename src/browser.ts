@@ -68,8 +68,25 @@ const PART = 6000;
 export type Page = { title: string; url: string; text: string; items: string[] };
 export function pageView(s: Page, part: number, tool: string): string {
   const parts = Math.max(1, Math.ceil(s.text.length / PART));
-  const at = Math.min(Math.max(1, Math.floor(part) || 1), parts);
-  return `${s.title}\n${s.url}\n\nElements:\n${s.items.join("\n") || "(none)"}\n\nPage text${parts > 1 ? ` (part ${at} of ${parts}, use ${tool} with part for the others)` : ""}:\n${s.text.slice((at - 1) * PART, at * PART)}`;
+  const at = Math.max(1, Math.floor(part) || 1);
+  if (at > parts) throw new Error(`This page has only ${parts} ${parts === 1 ? "part" : "parts"}, so there is nothing more to read. To find something in its source, use ${tool} with find.`);
+  // The numbers stay the same in every part, so the list is only shown once.
+  const items = at === 1 ? `Elements:\n${s.items.join("\n") || "(none)"}\n\n` : "";
+  return `${s.title}\n${s.url}\n\n${items}Page text${parts > 1 ? ` (part ${at} of ${parts}, use ${tool} with part for the others)` : ""}:\n${s.text.slice((at - 1) * PART, at * PART)}`;
+}
+
+/** Looks through the HTML and the scripts of a page, which its visible text does not show. */
+export const findInPage = (text: string) => `((q) => {
+  const out = [];
+  const look = (where, t) => { const low = t.toLowerCase(); for (let i = low.indexOf(q); i >= 0 && out.length < 15; i = low.indexOf(q, i + 300)) out.push(where + ": " + t.slice(Math.max(0, i - 150), i + q.length + 250).replace(/\\s+/g, " ").trim()); };
+  look("HTML", document.documentElement.outerHTML);
+  const forms = [...document.forms].slice(0, 10).map((f) => "form " + (f.id || f.getAttribute("name") || "") + " sends " + (f.getAttribute("method") || "get") + " to " + f.action);
+  const scripts = [...document.scripts].filter((x) => x.src).slice(0, 20).map((x) => x.src);
+  return JSON.stringify({ out, forms, scripts });
+})(${JSON.stringify(text.toLowerCase())})`;
+export function foundView(text: string, json: string): string {
+  const { out, forms, scripts } = JSON.parse(json) as Record<"out" | "forms" | "scripts", string[]>;
+  return [out.length ? `Found in the page source:\n${out.join("\n---\n")}` : `${JSON.stringify(text)} is not in the page source.`, forms.length && `Forms:\n${forms.join("\n")}`, scripts.length && `Script files, which were not searched:\n${scripts.join("\n")}`].filter(Boolean).join("\n\n");
 }
 
 export class Browser {
@@ -263,6 +280,10 @@ export class Browser {
     const v = await this.evaluate("({ dpr: devicePixelRatio, w: innerWidth, h: innerHeight, x: scrollX, y: scrollY, title: document.title, url: location.href })");
     const r = await this.send("Page.captureScreenshot", { format: "jpeg", quality: 75, captureBeyondViewport: false, clip: { x: v.x, y: v.y, width: v.w, height: v.h, scale: Math.min(1, 1280 / (v.w * v.dpr)) } });
     return { image: `data:image/jpeg;base64,${r.data}`, about: `Picture ${++this.shots} of ${v.url} (${v.title})` };
+  }
+
+  async find(text: string): Promise<string> {
+    return foundView(text, await this.evaluate(findInPage(text)));
   }
 
   async read(part = 1): Promise<string> {

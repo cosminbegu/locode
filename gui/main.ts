@@ -2,13 +2,15 @@ import { execFile, spawn } from "node:child_process";
 import { existsSync, type FSWatcher, readFileSync, realpathSync, watch, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, parse, resolve } from "node:path";
-import { app, BrowserWindow, dialog, ipcMain, Menu, type MenuItemConstructorOptions, net, protocol, shell, nativeImage, Notification, powerSaveBlocker, Tray } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, type MenuItemConstructorOptions, net, protocol, shell, nativeImage, Notification, powerSaveBlocker, session as sessions, systemPreferences, Tray } from "electron";
 import { network } from "../src/services.ts";
 import { readDocument } from "../src/documents.ts";
 import { formatDuration } from "../src/format.ts";
 import { findUpdate } from "../src/updates.ts";
 import { pathToFileURL } from "node:url";
 import { loadConfig, saveConfig } from "../src/config.ts";
+import { Parallel } from "../src/parallel.ts";
+import { installVoice, Listener, SPEECH, type SpeechSize, voiceReady } from "../src/voice.ts";
 import { type Run, Scheduler, type Start } from "../src/schedules.ts";
 import { resolveInside } from "../src/tools.ts";
 import { parseServers, splitCommand } from "../src/mcp.ts";
@@ -77,6 +79,9 @@ const scheduler = new Scheduler(
     if (!win && !scheduler.active) app.quit();
   },
 );
+const parallel = new Parallel(startJob, () => win && !win.isDestroyed() && win.webContents.send("event", { type: "tasks" }));
+const listener = new Listener();
+const quit = new AbortController();
 async function showWindow() {
   tray?.destroy();
   tray = null;
@@ -205,10 +210,10 @@ function buildMenu() {
       { role: "editMenu" },
       {
         label: "View",
-        submenu: [cmd("Changes and Checkpoints", "CmdOrCtrl+Shift+G", "git"), cmd("Toggle File Tree", "CmdOrCtrl+B", "toggleTree"), cmd("Swap Files and Chat Sides", undefined, "swapSides"), cmd("Search in Project", "CmdOrCtrl+Shift+F", "find"), cmd("Browser", "CmdOrCtrl+Shift+B", "browser"), cmd("New Browser Tab", "CmdOrCtrl+T", "newBrowserTab"), cmd("Quick Edit", "CmdOrCtrl+K", "quickEdit"), cmd("Focus Chat", "CmdOrCtrl+L", "focusChat"), cmd("Ask About Selection", "CmdOrCtrl+Shift+L", "askSelection"), sepr, { role: "zoomIn" }, { role: "zoomOut" }, { role: "resetZoom" }, sepr, { role: "togglefullscreen" }, { role: "toggleDevTools" }],
+        submenu: [cmd("Changes and Checkpoints", "CmdOrCtrl+Shift+G", "git"), cmd("Toggle File Tree", "CmdOrCtrl+B", "toggleTree"), cmd("Swap Files and Chat Sides", undefined, "swapSides"), cmd("Search in Project", "CmdOrCtrl+Shift+F", "find"), cmd("Browser", "CmdOrCtrl+Shift+B", "browser"), cmd("New Browser Tab", "CmdOrCtrl+T", "newBrowserTab"), cmd("Quick Edit", "CmdOrCtrl+K", "quickEdit"), cmd("Go to Definition", undefined, "definition"), cmd("Find Uses", undefined, "uses"), cmd("Focus Chat", "CmdOrCtrl+L", "focusChat"), cmd("Ask About Selection", "CmdOrCtrl+Shift+L", "askSelection"), sepr, { role: "zoomIn" }, { role: "zoomOut" }, { role: "resetZoom" }, sepr, { role: "togglefullscreen" }, { role: "toggleDevTools" }],
       },
       { label: "Run", submenu: [cmd("Run File", "F5", "runFile"), cmd("Stop Run", "Shift+F5", "stopRun"), sepr, cmd("Toggle Terminal", "Ctrl+`", "toggleTerminal"), cmd("New Terminal", "Ctrl+Shift+`", "newTerminal")] },
-      { label: "Chat", submenu: [cmd("Tasks…", "CmdOrCtrl+Shift+T", "tasks"), cmd("New Chat", "CmdOrCtrl+Shift+N", "newChat"), cmd("Conversation History…", "CmdOrCtrl+Shift+H", "history"), cmd("Compact Conversation", undefined, "compact"), cmd("Compare Models…", "CmdOrCtrl+Shift+M", "compare"), sepr, cmd("Undo Last Changes", undefined, "undoTurn"), cmd("Stop", undefined, "stop")] },
+      { label: "Chat", submenu: [cmd("Tasks…", "CmdOrCtrl+Shift+T", "tasks"), cmd("New Chat", "CmdOrCtrl+Shift+N", "newChat"), cmd("Conversation History…", "CmdOrCtrl+Shift+H", "history"), cmd("Speak or Stop Speaking", "CmdOrCtrl+Shift+D", "speak"), cmd("Compact Conversation", undefined, "compact"), cmd("Compare Models…", "CmdOrCtrl+Shift+M", "compare"), sepr, cmd("Undo Last Changes", undefined, "undoTurn"), cmd("Stop", undefined, "stop")] },
       { role: "windowMenu" },
       ...(mac ? [] : [{ label: "Help", submenu: [{ role: "about" }] } as MenuItemConstructorOptions]),
     ]),
@@ -359,7 +364,32 @@ const handlers: Record<string, (...args: any[]) => unknown> = {
   models: () => need().models(),
   useModel: (id) => void need().useModel(String(id)),
   setup: () => void need().setup(),
-  tasksView: () => ({ root: need().root, web: need().webView(), ...scheduler.view(), background: loadConfig().background, signIns: need().settings().project }),
+  codeShow: (path) => need().codeShow(String(path)),
+  codeHide: (path) => session?.codeHide(String(path)),
+  codeAsk: (what, path, line, column) => need().codeAsk(String(what), String(path), Number(line), Number(column)),
+  codeErrors: () => need().codeErrors(),
+  attemptAdd: (what) => parallel.add(need().root, String(what)),
+  attemptStop: (id) => parallel.stop(String(id)),
+  attemptDiscard: (id) => parallel.discard(String(id)),
+  attemptVersions: (id, path) => parallel.versions(String(id), String(path)),
+  attemptKeep: (id) => need().keepChanges((target) => parallel.keep(String(id), target)),
+  voiceState: () => {
+    const size = loadConfig().voice;
+    return { size, ready: !!size && voiceReady(size) };
+  },
+  voiceInstall: async (size) => {
+    if (!(String(size) in SPEECH)) throw new Error("There is no such speech model.");
+    await installVoice(size as SpeechSize, quit.signal);
+    saveConfig({ voice: size as SpeechSize });
+  },
+  voiceAllowed: () => (mac ? systemPreferences.askForMediaAccess("microphone") : true),
+  voiceText: (samples) => {
+    const size = loadConfig().voice;
+    if (!size) throw new Error("Voice input is not installed yet.");
+    if (!(samples instanceof Uint8Array) || samples.byteLength > 16000 * 4 * 310) throw new Error("This recording is too long.");
+    return listener.hear(samples, size);
+  },
+  tasksView: () => ({ root: need().root, attempts: parallel.list(need().root), web: need().webView(), ...scheduler.view(), background: loadConfig().background, signIns: need().settings().project }),
   saveWeb: (name) => need().saveWebTask(String(name).trim()),
   runWeb: (name) => void need().runWebTask(String(name)).catch((e) => win?.webContents.send("event", { type: "problem", text: (e as Error).message })),
   repairWeb: (name) => need().repairWebTask(String(name)),
@@ -451,6 +481,8 @@ else {
           return { error: (err as Error).message };
         }
       });
+    // Only the window of locode may use the microphone, and nothing may use the camera.
+    sessions.defaultSession.setPermissionRequestHandler((page, _, done, about) => done(page === win?.webContents && !(about as { mediaTypes?: string[] }).mediaTypes?.includes("video")));
     buildMenu();
     await loadShellPath();
     await createWindow();
@@ -471,6 +503,9 @@ else {
   });
   app.on("will-quit", () => {
     scheduler.close();
+    parallel.close();
+    listener.close();
+    quit.abort();
     session?.close();
     terminals?.close();
   });

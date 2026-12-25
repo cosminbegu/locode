@@ -53,6 +53,9 @@ export const waiting = (reply: string) => {
   return /\b(shall i|should i|would you like me|do you want me|may i|can i (go|proceed|continue)|please (confirm|provide|tell me))\b/i.test(end) || /\b(i('ll| will)|let me|i am going to|i'm going to) (now|next|start|begin|try|open|check|look|continue|proceed|click|read|run)\b[^\n]*$/i.test(end);
 };
 
+/** Tools that only look at something. */
+const LOOKING = /^(read_file|list_files|search_|find_|list_errors|browser_read|browser_tabs)|^mcp__Chrome__(read_page|get_|find_|check_|scroll)/;
+
 export class Agent {
   backend: Backend;
   messages: Message[];
@@ -99,7 +102,7 @@ export class Agent {
   }
 
   private get tools(): ToolSpec[] {
-    if (this.onlyTools) return TOOL_SPECS.filter((t) => this.onlyTools!.includes(t.name));
+    if (this.onlyTools) return [...TOOL_SPECS, ...this.extraTools].filter((t) => this.onlyTools!.includes(t.name));
     return [...TOOL_SPECS, ...this.extraTools];
   }
 
@@ -242,6 +245,10 @@ export class Agent {
     this.request = input;
     this.messages.push({ role: "user", content: input, ...(images.length ? { images } : {}) });
     const seen = new Map<string, { count: number; result: string; message: Message }>();
+    /** What was read last, whatever the arguments were, and how often the model did nearly the same in a row. */
+    const results = new Map<string, number>();
+    let habit = "";
+    let habits = 0;
     let nudges = 0;
     let pushes = 0;
     let stuck = 0;
@@ -286,6 +293,15 @@ export class Agent {
         return;
       }
 
+      // Only looking is counted. Clicking "next" many times can be real work.
+      const looks = r.toolCalls.every((c) => LOOKING.test(c.name));
+      const words = r.content.replace(/<think>[\s\S]*?<\/think>/g, "").replace(/\d+/g, "#").trim();
+      const now = looks ? `${words}|${r.toolCalls.map((c) => `${c.name} ${JSON.stringify(c.args)}`.replace(/\d+/g, "#")).join()}` : "";
+      habits = now && now === habit ? habits + 1 : 1;
+      habit = now;
+      // Reading a long file in silence is slow but fine. Saying the same sentence each time is not.
+      const [warnAt, stopAt] = words.length > 20 ? [4, 8] : [10, 40];
+      if (habits >= stopAt) stuck = 3;
       const answered = new Set<string>();
       const shown: string[] = [];
       const show = this.backend.vision ? (image: string) => void shown.push(image) : undefined;
@@ -314,10 +330,20 @@ export class Agent {
               message.content = ok
                 ? "You already made this exact call and the result has not changed. Use the earlier result and take a different next step."
                 : `${clip(result, 1500)}\nThis is the same error as before. Do not repeat this call; try something different.`;
-          } else seen.set(key, { count: 1, result, message });
+          } else {
+            seen.set(key, { count: 1, result, message });
+            // The same answer to different questions, for example past the end of something.
+            const same = `${call.name} ${result}`;
+            const times = LOOKING.test(call.name) && result.length > 200 ? (results.get(same) ?? 0) + 1 : 0;
+            if (times) results.set(same, times);
+            if (times >= 3) stuck++;
+            if (times >= 2) message.content = "This is exactly the same result as before, although you asked differently. There is nothing new here. Take a different next step.";
+          }
+          if (habits >= warnAt && call === r.toolCalls.at(-1)) message.content += `\n\nNote: you have now done nearly the same ${habits} times in a row. Going on like this will not help. Say what you have found so far, and use another tool or another way.`;
           // After a change, repeating a check such as the test suite is progress, not a loop.
           if (ok && (call.name === "edit_file" || call.name === "write_file")) {
             seen.clear();
+            results.clear();
             edited = true;
           }
           this.messages.push(message);

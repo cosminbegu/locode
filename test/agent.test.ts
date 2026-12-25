@@ -174,3 +174,25 @@ test("a full context is summarized in the middle of a task, which then continues
   await a.run("fix the wheel", context(root), { ...quiet, onCompact: (p) => phases.push(p) }, new AbortController().signal);
   assert.deepEqual([a.messages.at(-1)!.content, phases], ["finished", ["start", "done"]]);
 });
+const both = (content: string, name: string, args: object) => sse({ choices: [{ delta: { content, tool_calls: [{ index: 0, id: "c" + Math.random(), function: { name, arguments: JSON.stringify(args) } }] } }] }, { choices: [{ delta: {}, finish_reason: "tool_calls" }] });
+test("saying the same and only counting up is a loop", async () => {
+  const root = project();
+  writeFileSync(join(root, "a.txt"), Array.from({ length: 20000 }, (_, i) => `line ${i}`).join("\n"));
+  let n = 0;
+  const s = await serve((_, b) => ({ body: b.tools ? both("Let me look at the actual page source to find the real API endpoint.", "read_file", { path: "a.txt", start_line: 1 + 400 * n++ }) : say("I was stuck") }));
+  const a = new Agent(root, llama(s.url), { ...opts, maxSteps: 60 });
+  a.unattended = true;
+  await a.run("go", context(root), quiet, new AbortController().signal);
+  assert.equal(a.messages.at(-1)!.content, "I was stuck");
+  assert.ok(s.requests.length <= 9, `${s.requests.length} requests`);
+  assert.match(a.messages.filter((m) => m.role === "tool")[3].content, /nearly the same 4 times/);
+});
+test("reading a long file without a word is not stopped", async () => {
+  const root = project();
+  writeFileSync(join(root, "a.txt"), Array.from({ length: 8000 }, (_, i) => `line ${i}`).join("\n"));
+  let n = 0;
+  const s = await serve(() => ({ body: n < 20 ? callTool("read_file", { path: "a.txt", start_line: 1 + 400 * n++ }) : say("read it all") }));
+  const a = new Agent(root, llama(s.url), { ...opts, maxSteps: 60 });
+  await a.run("go", context(root), quiet, new AbortController().signal);
+  assert.equal(a.messages.at(-1)!.content, "read it all");
+});

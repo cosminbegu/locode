@@ -22,6 +22,10 @@ A desktop code editor made for AI models that run on your own computer, through 
 - **Several terminals** with names you choose. Double-click a name to change it.
 - **Built-in browser** with several tabs, which you can also rename. Open it with the Browser button at the bottom. You and the model share the tabs: it can switch between them, open pages, read, click, type, choose options, go back and, with a vision model, look at a screenshot. It does this without asking. You can change that in Settings.
 - **Proof of results.** locode records what the model really did: changed files, commands and their results, and websites. If the answer claims something else, such as a file that does not exist or tests that never ran, the model has to check again. What stays unproven is marked in red. This finds clear cases in English answers. It does not prove that everything else is right.
+- **Code help** for Python, JavaScript and TypeScript: go to a definition (F12), find all uses (Shift+F12), and a list of errors at the bottom of the window. The model has the same tools. Go, Rust and C or C++ work too if `gopls`, `rust-analyzer` or `clangd` is installed.
+- **Project memory.** The model notes short facts about your project and reads them in later conversations. You can read, change and delete them in Settings.
+- **Parallel tasks.** Up to three tasks work at the same time, each in its own copy of your project. You look at the changes and keep or discard them. On Windows the copy has no installed packages, so the model may have to install them first.
+- **Voice input.** Press the microphone and speak. The speech model runs on your computer. It is downloaded once (about 0.9 or 2.1 GB).
 - **Web tasks.** Save the steps the model took in Chrome, and repeat them without a model. A saved task always takes the same steps, so it does not choose again, for example when another product becomes the cheapest. If a page changes and a step fails, choose Repair and the model corrects the script.
 - **Schedules.** Let the model or a saved web task run at set times. The Tasks page shows what each run did.
 - **Saved sign-ins for Chrome**, separate for each project and off by default. You sign in yourself in an ordinary Chrome window.
@@ -116,6 +120,8 @@ npm run tui      # terminal version
 [MIT](LICENSE)
 
 File icons are from [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme), MIT License.
+
+The installers include [Pyright](https://github.com/microsoft/pyright) (MIT), [TypeScript Language Server](https://github.com/typescript-language-server/typescript-language-server) (Apache-2.0 and MIT) and [TypeScript](https://github.com/microsoft/TypeScript) (Apache-2.0). Their licence files are next to them.
 
 ## Run a task without the window
 

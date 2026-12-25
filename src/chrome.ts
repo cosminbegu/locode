@@ -11,7 +11,7 @@ import { assertReachable } from "./services.ts";
 export const CHROME = "chrome";
 export const SELENIUMBASE = "4.60.5";
 /** Nothing published later is installed, so everyone gets the packages this version was tested with. */
-const NEWEST = "2026-12-25T00:00:00Z";
+export const NEWEST = "2026-12-25T00:00:00Z";
 const UV = "0.14.0";
 const UV_FILES: Record<string, { file: string; sha256: string }> = {
   "darwin-arm64": { file: "uv-aarch64-apple-darwin.tar.gz", sha256: "9f29a3f22aff771cb5695eb5e3f77e359177e6d09ea0278b0aa3928ec6b63fb1" },
@@ -96,10 +96,10 @@ export function chromeInstalled(): boolean {
 /** Without Chrome or a relative of it, SeleniumBase can fetch Chromium itself. */
 export const hasChrome = () => CHROMES.some((c) => /chrome/i.test(c) && !/Chromium/.test(c) && existsSync(c));
 
-async function fetchUv(dir: string, signal: AbortSignal): Promise<string> {
+export async function fetchUv(dir: string, signal: AbortSignal): Promise<string> {
   // Windows on ARM runs the x64 version.
   const f = UV_FILES[`${process.platform}-${windows ? "x64" : process.arch}`];
-  if (!f) throw new Error("There is no version of SeleniumBase's installer for this computer.");
+  if (!f) throw new Error("There is no installer for this kind of computer.");
   const url = `https://github.com/astral-sh/uv/releases/download/${UV}/${f.file}`;
   assertReachable(url);
   const res = await fetch(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(300_000)]) }).catch(() => null);
@@ -116,6 +116,9 @@ async function fetchUv(dir: string, signal: AbortSignal): Promise<string> {
   return uv;
 }
 
+/** Keeps everything that uv installs in one folder of locode. */
+export const uvEnv = (dir: string, temp: string) => ({ ...process.env, UV_CACHE_DIR: join(temp, "cache"), UV_PYTHON_INSTALL_DIR: join(dir, "python"), UV_TOOL_DIR: join(dir, "tools"), UV_TOOL_BIN_DIR: join(dir, "bin"), UV_PYTHON_PREFERENCE: "only-managed", UV_NO_CONFIG: "1", UV_NO_PROGRESS: "1" });
+
 let installing: Promise<void> | null = null;
 /** Safe to call twice: the second call waits for the first. */
 export function installChrome(signal: AbortSignal): Promise<void> {
@@ -130,7 +133,7 @@ async function install(signal: AbortSignal) {
   try {
     const uv = await fetchUv(temp, signal);
     assertReachable("https://pypi.org");
-    const env = { ...process.env, UV_CACHE_DIR: join(temp, "cache"), UV_PYTHON_INSTALL_DIR: join(dir, "python"), UV_TOOL_DIR: join(dir, "tools"), UV_TOOL_BIN_DIR: join(dir, "bin"), UV_PYTHON_PREFERENCE: "only-managed", UV_NO_CONFIG: "1", UV_NO_PROGRESS: "1" };
+    const env = uvEnv(dir, temp);
     await run(uv, ["tool", "install", "--python", "3.13", "--exclude-newer", NEWEST, `seleniumbase[mcp]==${SELENIUMBASE}`], { env, signal, timeout: 1_200_000, maxBuffer: 1 << 24, windowsHide: true }).catch((e) => {
       signal.throwIfAborted();
       throw new Error(`SeleniumBase could not be installed. ${String(e.stderr || e.message).trim().slice(-500)}`);
@@ -169,7 +172,7 @@ export function describeChrome(tool: string, a: Record<string, any>): string {
 
 /** The model gets numbers for what it can see, because guessing selectors makes small models fill in the wrong field. */
 export const READ_PAGE = "mcp__Chrome__read_page";
-export const readPageSpec = { name: READ_PAGE, description: "Read the page in Chrome: its text, and its visible links, buttons and fields with their numbers and present values.", parameters: { type: "object", properties: { part: { type: "integer" } }, required: [] } };
+export const readPageSpec = { name: READ_PAGE, description: "Read the page in Chrome: its text, and its visible links, buttons and fields with their numbers and present values. Set find to search the page source (HTML and forms) for a text instead.", parameters: { type: "object", properties: { part: { type: "integer" }, find: { type: "string" } }, required: [] } };
 const SELECTORS = ["selector", "dropdown_selector", "secondary_selector", "parent_selector"];
 export type Captcha = { kind: string; solved: boolean; /** It now shows pictures or another puzzle. */ puzzle: boolean };
 /** Finds the checks for humans on a page. A passed one holds an answer from its provider, which is surer than how the page looks. */

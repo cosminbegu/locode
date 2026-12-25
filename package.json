@@ -1,6 +1,6 @@
 {
   "name": "locode",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "description": "Coding app for local models (llama.cpp and Ollama)",
   "license": "MIT",
   "repository": {
@@ -35,7 +35,10 @@
     "fflate": "^0.8.4",
     "material-icon-theme": "^5.41.0",
     "monaco-editor": "^0.58.0",
+    "pyright": "^1.1.414",
     "typescript": "^7.1.2",
+    "typescript-language-server": "^6.1.0",
+    "typescript5": "npm:typescript@^5.9.3",
     "unpdf": "^3.1.0"
   },
   "main": "dist/main.mjs",
@@ -52,14 +55,18 @@
       "!**/*.pdb"
     ],
     "asarUnpack": [
-      "node_modules/node-pty/**"
+      "node_modules/node-pty/**",
+      "dist/servers/**"
     ],
     "npmRebuild": false,
     "mac": {
       "target": [
         "dmg"
       ],
-      "category": "public.app-category.developer-tools"
+      "category": "public.app-category.developer-tools",
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "locode turns what you say into text for your message. This happens on your computer."
+      }
     },
     "win": {
       "target": [

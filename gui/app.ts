@@ -9,6 +9,8 @@ import { createCompare, scoreText } from "./compare.ts";
 import { createGit } from "./git.ts";
 import { createSearch } from "./search.ts";
 import { createTasks } from "./tasks.ts";
+import { createCode } from "./code.ts";
+import { createVoice } from "./voice.ts";
 import { createSettings } from "./settings.ts";
 import type { TerminalEvent, TerminalId } from "./terminal.ts";
 import type { Attachment, Entry, ModelChoice, SessionEvent, SettingsView, Status } from "../src/session.ts";
@@ -102,8 +104,7 @@ async function openFile(path: string) {
     }
     t = tabs.find((x) => x.path === path);
     if (!t) {
-      const uri = monaco.Uri.from({ scheme: "file", path: `/${path}` });
-      const model = monaco.editor.createModel(file.text, undefined, uri);
+      const model = code.adopt(path, file.text);
       const made: Tab = { path, model, mtime: file.mtime, saved: model.getAlternativeVersionId(), view: null, timer: 0, forceNext: false };
       model.onDidChangeContent(() => {
         clearTimeout(made.timer);
@@ -111,6 +112,7 @@ async function openFile(path: string) {
         drawTabs();
       });
       tabs.push(made);
+      code.opened(path);
       t = made;
     }
   }
@@ -341,6 +343,7 @@ function closeTab(t: Tab | null, force = false) {
   tabs = tabs.filter((x) => x !== t);
   if (t === active) activate(tabs[Math.min(at, tabs.length - 1)] ?? null);
   t.model.dispose();
+  code.closed(t.path);
   drawTabs();
 }
 
@@ -1392,6 +1395,7 @@ const settings = createSettings({
   opened: () => (palette.close(), tasksPage.hide()),
   chooseModel: () => run(chooseModel()),
   openFile: (path) => run(openFile(path)),
+  chooseVoice: () => voice.choose(),
 });
 
 let gitDiff: monaco.editor.IStandaloneDiffEditor | null = null;
@@ -1411,20 +1415,58 @@ const gitPage = createGit({
 });
 
 const comparison = createCompare({ call, toast, markdown, opened: () => (palette.close(), settings.hide(), gitPage.hide(), searchPage.hide(), tasksPage.hide()) });
-const tasksPage = createTasks({ call, toast, openFile: (p) => run(openFile(p)), opened: () => (palette.close(), settings.hide(), comparison.hide(), gitPage.hide(), searchPage.hide()) });
+const code = createCode({ call, toast, goTo, pick: openPalette });
+const voice = createVoice({
+  call,
+  toast,
+  pick: (title, list) => openPalette(title, (q) => list.filter((o) => o.label.toLowerCase().includes(q.toLowerCase()))),
+  heard: (text) => {
+    const at = input.selectionStart;
+    const before = input.value.slice(0, at);
+    input.setRangeText(`${before && !/\s$/.test(before) ? " " : ""}${text}`, at, input.selectionEnd, "end");
+    input.focus();
+  },
+});
+let changes: monaco.editor.IStandaloneDiffEditor | null = null;
+function showChanges(files: string[], load: (path: string) => Promise<{ before: string; after: string }>) {
+  const box = $<HTMLDialogElement>("difference");
+  const choice = $<HTMLSelectElement>("differenceFile");
+  choice.replaceChildren(...files.map((f) => new Option(f)));
+  box.showModal();
+  changes ??= monaco.editor.createDiffEditor($("differenceView"), { theme: "locode", automaticLayout: true, readOnly: true, fontSize: 13, minimap: { enabled: false }, hideUnchangedRegions: { enabled: true }, useInlineViewWhenSpaceIsLimited: true });
+  const draw = async () => {
+    const path = choice.value;
+    const v = await load(path);
+    if (choice.value !== path) return;
+    const lang = monaco.languages.getLanguages().find((l) => l.extensions?.some((x) => path.endsWith(x)))?.id;
+    const old = changes!.getModel();
+    changes!.setModel({ original: monaco.editor.createModel(v.before, lang), modified: monaco.editor.createModel(v.after, lang) });
+    old?.original.dispose();
+    old?.modified.dispose();
+  };
+  choice.onchange = () => run(draw());
+  run(draw());
+}
+$("closeDifference").onclick = () => {
+  $<HTMLDialogElement>("difference").close();
+};
+const tasksPage = createTasks({ call, toast, showChanges, openFile: (p) => run(openFile(p)), opened: () => (palette.close(), settings.hide(), comparison.hide(), gitPage.hide(), searchPage.hide()) });
 const searchPage = createSearch({
   call,
   toast,
   opened: () => (palette.close(), settings.hide(), gitPage.hide(), comparison.hide(), tasksPage.hide()),
-  goTo: (path, line, column, length) =>
-    run(
-      openFile(path).then(() => {
-        if (active?.path !== path) return;
-        editor.setSelection(new monaco.Selection(line, column, line, column + length));
-        editor.revealLineInCenter(line);
-      }),
-    ),
+  goTo,
 });
+function goTo(path: string, line: number, column: number, length = 0) {
+  run(
+    openFile(path).then(() => {
+      if (active?.path !== path) return;
+      editor.setSelection(new monaco.Selection(line, column, line, column + length));
+      editor.revealLineInCenter(line);
+      editor.focus();
+    }),
+  );
+}
 
 const commands: Record<string, () => void> = {
   tasks: () => (root ? tasksPage.show() : toast("Open a folder first.")),
@@ -1457,6 +1499,9 @@ const commands: Record<string, () => void> = {
     input.focus();
   },
   newChat: () => run(call("newChat")),
+  speak: () => voice.press(),
+  definition: () => void (active && (editor.focus(), editor.trigger("menu", "editor.action.revealDefinition", null))),
+  uses: () => void (active && (editor.focus(), editor.trigger("menu", "editor.action.goToReferences", null))),
   undoTurn: () => run(call("undoTurn")),
   stop: () => run(stopWork()),
   find: () => (root ? searchPage.show(active && editor.getSelection() ? active.model.getValueInRange(editor.getSelection()!) : "") : toast("Open a folder first.")),
@@ -1585,6 +1630,8 @@ bridge.onEvent((e: SessionEvent | TerminalEvent | { type: "opened"; root: string
       return settings.update(e.extensions);
     case "disk":
       return run(syncFromDisk());
+    case "problems":
+      return code.problems(e.path, e.problems);
     case "written": {
       const t = tabs.find((x) => x.path === e.path);
       if (!t) return;

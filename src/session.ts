@@ -5,7 +5,7 @@ import { tmpdir, totalmem } from "node:os";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { Agent, type AgentEvents } from "./agent.ts";
 import { ActivityLog } from "./activity.ts";
-import { Browser, type Page, pageView, SNAPSHOT, type Tabs } from "./browser.ts";
+import { Browser, findInPage, foundView, type Page, pageView, SNAPSHOT, type Tabs } from "./browser.ts";
 import { suggestCheck } from "./check.ts";
 import { type Checkpoint, Checkpoints } from "./checkpoints.ts";
 import { compare, type CompareRun, type Contestant, READ_ONLY, type Task } from "./compare.ts";
@@ -22,8 +22,11 @@ import { isDocument, readDocument } from "./documents.ts";
 import { type FindOptions, type FindResult, find, replaceIn } from "./find.ts";
 import { addUsage, monthUsage, noUsage, recordUsage, type Usage } from "./usage.ts";
 import { type Backend, chat, type FimTarget, infill, meter, type Message, probe, type ToolCall } from "./llm.ts";
+import type { Kept, Target } from "./parallel.ts";
 import { CodeIndex, listAll, listEmptyFolders } from "./search.ts";
 import { checkProfile, keyOf, type Profile, profileKey, type Score } from "./profiles.ts";
+import { certain, CodeHelp, type Place, type Problem } from "./lsp.ts";
+import { memoryText, readMemory, REMEMBER, remember, writeMemory } from "./memory.ts";
 import { type Done, doubts, isWeb, summary } from "./proof.ts";
 import { sandboxAvailable } from "./sandbox.ts";
 import { outsideScope, parseScope } from "./scope.ts";
@@ -37,6 +40,11 @@ const PLAN_REQUEST = `
 
 Before you change anything: look at the project with your tools, then reply with a plan and stop. Start the reply with a line that says "Plan:", then list the steps as a short numbered list that names the files you will change. You cannot change files or run commands yet. If I only asked a question, answer it instead and write no plan.`;
 const UNATTENDED = "You work unattended. Nobody can answer questions or confirm steps, so never ask. Decide yourself, carry the task out to the end, and check the result. If one way fails, try another. If something is refused, go on without it. Finish with a short report of what you did, what you found and what is still open.";
+const CODE_TOOLS = [
+  { name: "find_definition", description: "Find where a function, class or variable is defined. More exact than searching for text.", parameters: { type: "object", properties: { name: { type: "string" }, path: { type: "string", description: "A file that uses the name" }, line: { type: "integer" } }, required: ["name"] } },
+  { name: "find_uses", description: "Find every place that uses a function, class or variable. Do this before you rename or change one.", parameters: { type: "object", properties: { name: { type: "string" }, path: { type: "string", description: "A file that defines or uses the name" }, line: { type: "integer" } }, required: ["name"] } },
+  { name: "list_errors", description: "List the mistakes that code analysis finds in one file, or in the whole project without a path.", parameters: { type: "object", properties: { path: { type: "string" } }, required: [] } },
+];
 const isPlan = (text: string) => /^[\s#*_>-]*plan\b/im.test(text);
 
 export type Entry = { id: number; kind: "user" | "assistant" | "tool" | "notice" | "error"; text: string; detail?: string; state?: "running" | "ok" | "failed"; attached?: string[] };
@@ -71,7 +79,7 @@ export type Status = {
   usage: Usage;
 };
 export type Extensions = { commands: { name: string; description: string }[]; servers: ServerInfo[]; plugins: { name: string; description: string; version: string; enabled: boolean; summary: string; problem: string }[] };
-export type SettingsView = Pick<Config, "contextLimit" | "maxSteps" | "autoCompact" | "autocomplete" | "backupDir" | "chatUrls" | "modelDirs" | "prompts" | "activePrompt" | "browserAuto" | "commandAuto" | "unattended" | "sandbox" | "notify" | "checkUpdates" | "roles" | "tests"> & { usage: { key: string; usage: Usage }[];  sandboxAvailable: boolean; project: { commands: boolean; check: string; checkOn: boolean; scope: string; rules: number; signIns: boolean; hasSignIns: boolean }; googleDrive: string[]; conversationsDir: string; services: { name: string; url: string; models: string[]; hasKey: boolean }[]; profiles: Record<string, Profile>; current: string };
+export type SettingsView = Pick<Config, "contextLimit" | "maxSteps" | "autoCompact" | "autocomplete" | "backupDir" | "chatUrls" | "modelDirs" | "prompts" | "activePrompt" | "browserAuto" | "commandAuto" | "unattended" | "sandbox" | "notify" | "checkUpdates" | "roles" | "tests"> & { usage: { key: string; usage: Usage }[];  sandboxAvailable: boolean; project: { commands: boolean; check: string; checkOn: boolean; scope: string; rules: number; signIns: boolean; hasSignIns: boolean; memory: string }; googleDrive: string[]; conversationsDir: string; services: { name: string; url: string; models: string[]; hasKey: boolean }[]; profiles: Record<string, Profile>; current: string };
 export type SessionEvent =
   | { type: "entry"; entry: Entry }
   | { type: "entries"; entries: Entry[] }
@@ -79,6 +87,7 @@ export type SessionEvent =
   | { type: "files"; files: string[]; others: string[]; emptyFolders: string[] }
   | { type: "written"; path: string; text: string | null }
   | { type: "disk" }
+  | { type: "problems"; path: string; problems: Problem[] }
   | { type: "git"; repo: boolean; branch: string; changes: number }
   | { type: "compare"; runs: CompareRun[]; active: boolean; judged: string; tasks: Task[] | null }
   | { type: "download"; download: Download }
@@ -153,6 +162,7 @@ export class Session {
   private projectServers = "";
   private undoSteps: Map<string, { before: string | null; after: string }>[] = [];
   private shellNotes: string[] = [];
+  private code: CodeHelp;
   private points: Checkpoints;
   private pointsProblem = "";
   private repo: Git;
@@ -184,6 +194,7 @@ export class Session {
     this.points = new Checkpoints(root, cacheDir(root));
     this.repo = new Git(root);
     this.activity = new ActivityLog(root);
+    this.code = new CodeHelp(root, (p) => this.current(join(root, p)), (path, problems) => this.emit({ type: "problems", path, problems }));
     network.offline = this.browser.localOnly = this.cfg.offline;
     meter.onUsage = (b, tokensIn, tokensOut) => {
       if (this.closed || b.kind !== "openai" || isPrivate(b.url)) return;
@@ -228,6 +239,7 @@ export class Session {
     if (this.backupPending) this.backupNow();
     this.closed = true;
     if (this.signingIn) void closeGently(this.signingIn);
+    this.code.close();
     this.hub.close();
     this.browser.close();
     this.servers.stop();
@@ -462,7 +474,7 @@ export class Session {
 
   settings(): SettingsView {
     const { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, browserAuto, commandAuto, unattended, sandbox, notify, checkUpdates, roles, tests } = this.cfg;
-    return { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, browserAuto, commandAuto, unattended, sandbox, notify, checkUpdates, roles, tests, usage: monthUsage(), sandboxAvailable, project: { commands: !!this.choices.commands, check: this.choices.check ?? suggestCheck(this.root), checkOn: !this.choices.checkOff, scope: this.scopeText(), rules: parseScope(this.scopeText()).rules.length, signIns: !!this.choices.signIns, hasSignIns: existsSync(profileFor(this.root)) }, googleDrive: googleDriveFolders(), conversationsDir: join(this.root, ".locode", "conversations"), // The keys stay out of the window.
+    return { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, browserAuto, commandAuto, unattended, sandbox, notify, checkUpdates, roles, tests, usage: monthUsage(), sandboxAvailable, project: { commands: !!this.choices.commands, check: this.choices.check ?? suggestCheck(this.root), checkOn: !this.choices.checkOff, scope: this.scopeText(), rules: parseScope(this.scopeText()).rules.length, signIns: !!this.choices.signIns, hasSignIns: existsSync(profileFor(this.root)), memory: readMemory(this.root) }, googleDrive: googleDriveFolders(), conversationsDir: join(this.root, ".locode", "conversations"), // The keys stay out of the window.
       services: this.cfg.services.map((s) => ({ name: s.name, url: s.url, models: s.models.map((m) => m.id), hasKey: !!s.key })), profiles: this.cfg.profiles, current: this.agent ? keyOf(this.agent.backend) : "" };
   }
 
@@ -727,13 +739,15 @@ export class Session {
   private equip(agent: Agent) {
     const skills = this.commands.filter((c) => c.modelMayUse).slice(0, 60);
     agent.extraTools = [
+      REMEMBER,
+      ...(this.files.some((f) => this.code.knows(f)) ? CODE_TOOLS : []),
       ...(this.hub.named(CHROME, "run_javascript") ? [readPageSpec] : []),
       ...this.hub.specs(),
       ...(skills.length ? [{ name: "use_skill", description: "Open a skill, which holds instructions for a kind of task. Set file to read another file of the skill.", parameters: { type: "object", properties: { name: { type: "string", enum: skills.map((s) => s.name) }, file: { type: "string" } }, required: ["name"] } }] : []),
     ];
     const own = this.prompt()?.text.trim();
     const about = skills.length ? `Skills you can open with use_skill. Open one before starting a task it covers:\n${skills.map((s) => `- ${s.name}: ${s.description}`).join("\n")}` : "";
-    agent.setInstructions([own && `Instructions from the user, which apply to everything you do here:\n${own}`, this.aboutScope(), about, this.hub.info().some((s) => s.id === CHROME && s.state === "ready") && CHROME_HELP, this.allowAll && UNATTENDED].filter(Boolean).join("\n\n"));
+    agent.setInstructions([own && `Instructions from the user, which apply to everything you do here:\n${own}`, this.aboutScope(), memoryText(this.root), about, this.hub.info().some((s) => s.id === CHROME && s.state === "ready") && CHROME_HELP, this.allowAll && UNATTENDED].filter(Boolean).join("\n\n"));
   }
 
   private external(name: string, args: Record<string, any>, signal: AbortSignal): Promise<string> | null {
@@ -741,7 +755,10 @@ export class Session {
       const skill = this.commands.find((c) => c.modelMayUse && c.name === args.name);
       return skill ? (async () => readSkill(skill, args.file ? String(args.file) : undefined))() : Promise.reject(new Error(`There is no skill named ${args.name}.`));
     }
-    if (name === READ_PAGE) return this.stayOut(signal).then(() => this.chromePage(signal, Number(args.part) || 1));
+    if (name === "remember") return (async () => remember(this.root, String(args.note ?? ""), String(args.replaces ?? "")))();
+    if (name === "find_definition" || name === "find_uses") return this.findCode(name, args);
+    if (name === "list_errors") return this.listErrors(args.path ? String(args.path) : "");
+    if (name === READ_PAGE) return this.stayOut(signal).then(async () => (args.find ? foundView(String(args.find), await this.chromeJs(findInPage(String(args.find)), signal)) : this.chromePage(signal, Number(args.part) || 1)));
     const at = this.hub.find(name);
     if (!at) return null;
     if (at.id === CHROME) return this.chrome(name, at.tool, args, signal);
@@ -750,6 +767,96 @@ export class Session {
       if (!verdict.ok) throw new Error(`The user did not allow this tool.${verdict.reason ? ` They said: ${verdict.reason}` : ""}`);
       return this.hub.call(name, args, signal);
     })();
+  }
+
+  // ---- code help ----
+
+  /** Small models give lines and columns that are slightly off, so a name is enough. */
+  private async findCode(tool: string, args: Record<string, any>): Promise<string> {
+    const name = String(args.name ?? "").replace(/\(.*$/s, "").trim().split(/[.:#]+/).filter(Boolean).at(-1) ?? "";
+    if (!/^[\p{L}_$][\p{L}\p{N}_$]*$/u.test(name)) throw new Error("Give the name of one function, class or variable.");
+    const word = new RegExp(`(?<![\\p{L}\\p{N}_$])${name.replaceAll("$", "\\$")}(?![\\p{L}\\p{N}_$])`, "u");
+    const given = args.path ? this.rel(resolveInside(this.root, String(args.path))) : "";
+    let from: Place | null = null;
+    // The line that defines the name is the surest place to ask about.
+    const defines = new RegExp(`\\b(def|class|function|func|fn|const|let|var|type|interface|enum|struct|trait|impl)\\s+[*&]?${name.replaceAll("$", "\\$")}(?![\\p{L}\\p{N}_$])`, "u");
+    for (const wanted of [defines, word]) {
+      for (const path of given ? [given] : this.files) {
+        if (from || !this.code.knows(path)) continue;
+        const lines = (this.current(join(this.root, path)) ?? "").split("\n");
+        const near = Math.max(0, (Number(args.line) || 1) - 1);
+        const hits = lines.flatMap((l, i) => (l.length < 2000 && wanted.test(l) && !/^\s*(#|\/\/|\*)/.test(l) ? [i] : []));
+        const at = hits.sort((a, b) => Math.abs(a - near) - Math.abs(b - near))[0];
+        if (at === undefined) continue;
+        const column = lines[at].search(word) + 1;
+        from = { path, line: at + 1, column, endLine: at + 1, endColumn: column + name.length };
+      }
+    }
+    if (!from) throw new Error(`${name} was not found${given ? ` in ${given}` : ""}.`);
+    const found = tool === "find_uses" ? await this.code.uses(from.path, from.line, from.column, this.files) : await this.code.definition(from.path, from.line, from.column);
+    if (!found.length) return `Nothing was found for ${name} at ${from.path}:${from.line}. Try search_text.`;
+    const lines = found.slice(0, 80).map((p) => `${p.path}:${p.line}: ${p.outside ? "(in a library)" : (this.current(join(this.root, p.path))?.split("\n")[p.line - 1] ?? "").trim().slice(0, 200)}`);
+    return `${tool === "find_uses" ? `${found.length} places use or define ${name}` : `${name} is defined here`}:\n${lines.join("\n")}${found.length > 80 ? "\n[More exist]" : ""}`;
+  }
+
+  private async listErrors(path: string): Promise<string> {
+    const one = path && this.rel(resolveInside(this.root, path));
+    if (one && !this.code.knows(one)) throw new Error(`There is no code help for ${one}.`);
+    const { checked, found } = await this.codeErrors(one ? [one] : undefined);
+    const errors = found.filter((p) => p.level === "error");
+    const about = `${checked.length} ${checked.length === 1 ? "file was" : "files were"} checked`;
+    return errors.length ? `${errors.length} errors, ${about}:\n${errors.slice(0, 60).map((p) => `${p.path}:${p.line}: ${p.text.split("\n")[0]}`).join("\n")}` : `No errors, ${about}.`;
+  }
+
+  codeErrors(paths = this.files.filter((f) => this.code.knows(f)).slice(0, 400)) {
+    return this.code.problems(paths, 45_000);
+  }
+  codeShow(path: string) {
+    return this.code.show(path);
+  }
+  codeHide(path: string) {
+    this.code.hide(path);
+  }
+  codeAsk(what: string, path: string, line: number, column: number) {
+    if (!this.code.knows(path)) return what === "hover" ? "" : [];
+    return what === "hover" ? this.code.hover(path, line, column) : what === "uses" ? this.code.uses(path, line, column, this.files) : this.code.definition(path, line, column);
+  }
+
+  /** Brings the work of a parallel task into the project. */
+  async keepChanges(work: (target: Target) => Promise<Kept>): Promise<Kept> {
+    if (this.running) throw new Error("Wait until the model has finished, or press Stop.");
+    await this.checkpoint("Before keeping a parallel task");
+    const edits: (typeof this.undoSteps)[number] = new Map();
+    const kept = await work({
+      read: (path) => {
+        const abs = resolveInside(this.root, path);
+        const open = this.unsaved.get(abs);
+        return open !== undefined ? Buffer.from(open) : existsSync(abs) ? readFileSync(abs) : null;
+      },
+      write: (path, data) => {
+        const abs = resolveInside(this.root, path);
+        const before = this.current(abs);
+        if (data === null) {
+          rmSync(abs, { force: true });
+          this.unsaved.delete(abs);
+          this.emit({ type: "written", path, text: null });
+        } else if (data.includes(0)) {
+          mkdirSync(dirname(abs), { recursive: true });
+          writeFileSync(abs, data);
+          return;
+        } else this.put(abs, data.toString("utf8"));
+        if (data) edits.set(abs, { before, after: data.toString("utf8") });
+      },
+    });
+    if (edits.size) this.undoSteps.push(edits);
+    if (kept.done.length) {
+      this.add("notice", `Kept from a parallel task: ${kept.done.join(", ")}.`);
+      this.shellNotes.push(`The user added changes from another task to: ${kept.done.join(", ")}.`);
+    }
+    this.save();
+    this.status();
+    await this.refreshFiles();
+    return kept;
   }
 
   private async chrome(name: string, tool: string, given: Record<string, any>, signal: AbortSignal): Promise<string> {
@@ -932,6 +1039,7 @@ export class Session {
 
   /** Something outside the app changed the folder. */
   async diskChanged() {
+    this.code.changed();
     await this.refreshFiles();
     this.emit({ type: "disk" });
     if (this.readProjectServers() !== this.projectServers) this.loadExtensions();
@@ -982,6 +1090,7 @@ export class Session {
     const abs = resolveInside(this.root, path);
     if (text === null) this.unsaved.delete(abs);
     else this.unsaved.set(abs, text);
+    this.code.changed([this.rel(abs)]);
   }
 
   private current(abs: string): string | null {
@@ -992,6 +1101,7 @@ export class Session {
     mkdirSync(dirname(abs), { recursive: true });
     writeFileSync(abs, text);
     this.unsaved.delete(abs);
+    this.code.changed([this.rel(abs)]);
     this.emit({ type: "written", path: this.rel(abs), text });
   }
 
@@ -1120,8 +1230,9 @@ export class Session {
     return [`Scope of this project, set by the user:`, rules.length ? `The user is authorized to test and connect to these systems: ${rules.join(", ")}. Do not contact any other system without asking.` : "", notes].filter(Boolean).join("\n");
   }
 
-  changeProject(patch: { signIns?: unknown; commands?: unknown; check?: unknown; checkOn?: unknown; scope?: unknown }) {
+  changeProject(patch: { memory?: unknown; signIns?: unknown; commands?: unknown; check?: unknown; checkOn?: unknown; scope?: unknown }) {
     if (typeof patch.commands === "boolean") this.choices.commands = patch.commands || undefined;
+    if (typeof patch.memory === "string") writeMemory(this.root, patch.memory);
     if (typeof patch.signIns === "boolean") {
       if (this.running) throw new Error("Wait until the model has finished, or press Stop.");
       this.choices.signIns = patch.signIns || undefined;
@@ -1148,6 +1259,23 @@ export class Session {
 
   /** Runs the project's own check after the model has changed files. */
   private async check(signal: AbortSignal): Promise<string> {
+    return (await this.projectCheck(signal)) || (await this.certainErrors());
+  }
+
+  /** Wrong syntax and unknown names are found at once, also in projects without a check of their own. */
+  private async certainErrors(): Promise<string> {
+    const edited = [...new Set(this.done.filter((d) => d.ok && (d.tool === "edit_file" || d.tool === "write_file")).map((d) => this.rel(resolveInside(this.root, d.detail))))];
+    const { found } = await this.code.problems(edited, 12_000);
+    const wrong = found.filter(certain);
+    if (!wrong.length) return "";
+    const text = wrong.slice(0, 15).map((p) => `${p.path}:${p.line}: ${p.text.split("\n")[0]}`).join("\n");
+    const entry = this.add("tool", `Code help: ${wrong.length} ${wrong.length === 1 ? "mistake" : "mistakes"} in changed files`, "failed");
+    entry.detail = text;
+    this.changed(entry);
+    return text;
+  }
+
+  private async projectCheck(signal: AbortSignal): Promise<string> {
     const command = this.choices.check ?? suggestCheck(this.root);
     if (this.choices.checkOff || !command) return "";
     if (this.choices.checkAllowed !== command && !this.allowAll) {
@@ -1314,6 +1442,10 @@ export class Session {
   private describe(c: ToolCall): string {
     const a = c.args;
     const names: Record<string, string> = {
+      remember: `Note for later: ${a.note}`,
+      find_definition: `Find where ${a.name} is defined`,
+      find_uses: `Find uses of ${a.name}`,
+      list_errors: `Look for mistakes ${a.path ? `in ${a.path}` : ""}`,
       list_files: `List files ${a.filter ?? ""}`,
       read_file: `Read ${a.path}${a.start_line > 1 ? ` from line ${a.start_line}` : ""}`,
       search_text: `Search for ${a.pattern}`,

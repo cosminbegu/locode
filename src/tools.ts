@@ -74,7 +74,7 @@ export const TOOL_SPECS: ToolSpec[] = [
   spec("write_file", "Create a new file, or replace a whole small file. Prefer edit_file for existing files.", { path: str, content: str }, ["path", "content"]),
   spec("run_command", "Run a shell command in the project folder, such as tests or a build. Not for long-running servers.", { command: str }, ["command"]),
   spec("browser_open", "Open an http(s) URL in a real browser. Returns page text, numbered elements and console messages. Set new_tab to keep the current page open too.", { url: str, new_tab: { type: "boolean" } }, ["url"]),
-  spec("browser_read", "Read the current browser page, which the user may have opened. Long pages have several parts.", { part: int }, []),
+  spec("browser_read", "Read the visible text of the current browser page, which the user may have opened. Long pages have several parts. Set find to search the page source (HTML and forms) for a text instead.", { part: int, find: str }, []),
   spec("browser_tabs", "List the open browser tabs. With a tab number, work in that tab from now on.", { tab: int }, []),
   spec("browser_back", "Go back to the previous browser page.", {}, []),
   spec("browser_screenshot", "Look at a picture of the browser page, to check layout and design.", {}, []),
@@ -183,7 +183,7 @@ async function save(ctx: ToolContext, abs: string, rel: string, before: string |
 }
 
 export async function runTool(name: string, args: Record<string, any>, ctx: ToolContext): Promise<string> {
-  if (ctx.readOnly && !["list_files", "read_file", "search_text", "search_code"].includes(name)) throw new ToolError("Only reading is possible right now, so nothing was changed. Answer without this tool.");
+  if (ctx.readOnly && !["list_files", "read_file", "search_text", "search_code", "find_definition", "find_uses", "list_errors"].includes(name)) throw new ToolError("Only reading is possible right now, so nothing was changed. Answer without this tool.");
   const external = REQUIRED.has(name) ? null : ctx.external?.(name, args);
   if (external) return clip(await external, 20_000);
   const required = REQUIRED.get(name);
@@ -289,7 +289,7 @@ export async function runTool(name: string, args: Record<string, any>, ctx: Tool
       return clip(await ctx.browser.open(url.href, args.new_tab === true || args.new_tab === "true"), 9000);
     }
     case "browser_read":
-      return clip(await ctx.browser.read(Number(args.part ?? 1)), 9000);
+      return clip(args.find ? await ctx.browser.find(String(args.find)) : await ctx.browser.read(Number(args.part ?? 1)), 9000);
     case "browser_tabs":
       return clip(await ctx.browser.switchTab(args.tab === undefined || args.tab === null || args.tab === "" ? undefined : Number(args.tab)), 9000);
     case "browser_back":

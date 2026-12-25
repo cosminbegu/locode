@@ -3,7 +3,7 @@ import { formatDuration, usageText } from "../src/format.ts";
 import { scoreText } from "./compare.ts";
 import type { Extensions, ModelChoice, SettingsView } from "../src/session.ts";
 
-type Tools = { call<T = any>(name: string, ...args: unknown[]): Promise<T>; toast(text: string): void; pick(title: string, options: { label: string; detail?: string; run: () => void }[]): void; opened(): void; chooseModel(): void; openFile(path: string): void };
+type Tools = { call<T = any>(name: string, ...args: unknown[]): Promise<T>; toast(text: string): void; pick(title: string, options: { label: string; detail?: string; run: () => void }[]): void; opened(): void; chooseModel(): void; openFile(path: string): void; chooseVoice(): void };
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -15,7 +15,7 @@ function el(tag: string, cls = "", text = ""): HTMLElement {
 }
 
 /** The settings page. Everything on it takes effect at once, so there is no save button. */
-export function createSettings({ call, toast, pick, opened, chooseModel, openFile }: Tools) {
+export function createSettings({ call, toast, pick, opened, chooseModel, openFile, chooseVoice }: Tools) {
   let extensions: Extensions = { commands: [], servers: [], plugins: [] };
   let view: SettingsView | null = null;
 
@@ -159,6 +159,10 @@ export function createSettings({ call, toast, pick, opened, chooseModel, openFil
   const project = (id: string, make: () => object) => ($(id).onchange = () => attempt(() => call("changeProject", make()).then(() => refresh())));
   project("setCheckOn", () => ({ checkOn: field("setCheckOn").checked }));
   project("setCheck", () => ({ check: field("setCheck").value }));
+  project("setMemory", () => ({ memory: field("setMemory").value }));
+  $("voiceChoose").onclick = () => {
+    chooseVoice();
+  };
   project("setScope", () => ({ scope: field("setScope").value }));
   $("setUnattended").onchange = () => change({ unattended: field("setUnattended").value === "all" });
   $("setCommands").onchange = () => {
@@ -181,6 +185,8 @@ export function createSettings({ call, toast, pick, opened, chooseModel, openFil
     const p = view!.project;
     field("setCheckOn").checked = p.checkOn;
     if (document.activeElement !== $("setCheck")) field("setCheck").value = p.check;
+    if (document.activeElement !== $("setMemory")) field("setMemory").value = p.memory;
+    void call("voiceState").then((v) => ($("voiceNow").textContent = v.ready ? `In use: ${v.size === "large" ? "Large" : "Small"} speech model.` : "Not installed yet."));
     if (document.activeElement !== $("setScope")) field("setScope").value = p.scope;
     $("scopeState").textContent = p.rules ? `${p.rules} ${p.rules === 1 ? "system is" : "systems are"} in scope. locode asks you before a command, page or tool names any other system, or refuses it when working unattended. It cannot see addresses that a script works out by itself.` : "No systems are listed, so locode does not check where commands connect to.";
     field("setUnattended").value = view!.unattended ? "all" : "project";

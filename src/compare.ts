@@ -44,7 +44,7 @@ export function passes(answer: string, expect: string): boolean | null {
   });
 }
 
-export const READ_ONLY = ["list_files", "read_file", "search_text", "search_code"];
+export const READ_ONLY = ["find_definition", "find_uses", "list_errors", "list_files", "read_file", "search_text", "search_code"];
 
 async function answer(run: CompareRun, c: Contestant, backend: Backend, task: Task, root: string, ctx: ToolContext, canRead: boolean, signal: AbortSignal, changed: () => void) {
   const began = Date.now();

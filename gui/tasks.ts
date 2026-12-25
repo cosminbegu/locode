@@ -1,10 +1,11 @@
 import { formatDuration } from "../src/format.ts";
+import type { Attempt, Kept } from "../src/parallel.ts";
 import type { Run, Schedule, When } from "../src/schedules.ts";
 import type { SettingsView } from "../src/session.ts";
 import type { WebTask } from "../src/webtasks.ts";
 
-type Tools = { call<T = any>(name: string, ...args: unknown[]): Promise<T>; toast(text: string): void; opened(): void; openFile(path: string): void };
-type View = { root: string; web: { tasks: WebTask[]; steps: number; request: string }; schedules: (Schedule & { next: number; waiting: boolean })[]; runs: Run[]; background: boolean; signIns: SettingsView["project"] };
+type Tools = { call<T = any>(name: string, ...args: unknown[]): Promise<T>; toast(text: string): void; opened(): void; openFile(path: string): void; showChanges(files: string[], load: (path: string) => Promise<{ before: string; after: string }>): void };
+type View = { root: string; attempts: Attempt[]; web: { tasks: WebTask[]; steps: number; request: string }; schedules: (Schedule & { next: number; waiting: boolean })[]; runs: Run[]; background: boolean; signIns: SettingsView["project"] };
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 function el(tag: string, cls = "", text = ""): HTMLElement {
@@ -25,7 +26,7 @@ function whenText(w: When): string {
 }
 
 /** The page with saved web tasks, sign-ins, schedules and what they did. */
-export function createTasks({ call, toast, opened, openFile }: Tools) {
+export function createTasks({ call, toast, opened, openFile, showChanges }: Tools) {
   const box = (id: string) => $<HTMLInputElement>(id);
   let view: View | null = null;
   let timer = 0;
@@ -62,7 +63,7 @@ export function createTasks({ call, toast, opened, openFile }: Tools) {
   }
 
   function draw() {
-    const { web, schedules, runs, background, signIns, root } = view!;
+    const { web, attempts, schedules, runs, background, signIns, root } = view!;
     box("webName").disabled = $<HTMLButtonElement>("saveWebButton").disabled = !web.steps;
     $("webAbout").textContent = web.steps ? `${web.steps} steps from: ${web.request}` : "There are no new steps in Chrome to save. Ask the model to do something on a website first.";
     $("webList").replaceChildren(
@@ -76,6 +77,37 @@ export function createTasks({ call, toast, opened, openFile }: Tools) {
           }),
         ]),
       ),
+    );
+    const opened = new Set([...document.querySelectorAll<HTMLDetailsElement>("#attemptList details[open]")].map((d) => d.dataset.id));
+    $("attemptList").replaceChildren(
+      ...attempts.map((a) => {
+        const card = el("div", "attempt");
+        const state = { waiting: "Waiting", running: "Working", ok: "Done", failed: "Failed", stopped: "Stopped" }[a.state];
+        const over = a.state !== "waiting" && a.state !== "running";
+        const changes = a.changes.length ? `${a.changes.length} ${a.changes.length === 1 ? "file" : "files"} changed: ${a.changes.slice(0, 4).join(", ")}${a.changes.length > 4 ? "…" : ""}` : "No files changed";
+        const row = item(a.what, over ? `${changes}${a.end > a.start ? `, ${formatDuration(a.end - a.start)}` : ""}` : a.output.split("\n").findLast((l) => l.trim()) ?? "", [
+          ...(over && a.changes.length
+            ? [
+                button("Show changes", async () => showChanges(a.changes, (path) => call("attemptVersions", a.id, path))),
+                button("Keep", async () => {
+                  const kept = await call<Kept>("attemptKeep", a.id);
+                  toast(kept.conflicts.length ? `Kept ${kept.done.length} files. You also changed the same lines in ${kept.conflicts.join(", ")}, so ${kept.conflicts.length === 1 ? "this file was" : "these files were"} left as they are.` : `Kept the changes in ${kept.done.join(", ")}.`);
+                }),
+              ]
+            : []),
+          over
+            ? button("Discard", async () => {
+                if (!a.changes.length || confirm("Delete this copy and its changes?")) await call("attemptDiscard", a.id);
+              })
+            : button("Stop", () => call("attemptStop", a.id)),
+        ], el("strong", a.state, state));
+        const d = el("details") as HTMLDetailsElement;
+        d.dataset.id = a.id;
+        d.open = opened.has(a.id);
+        d.append(el("summary", "", "What it did"), el("pre", "", a.output || "Nothing yet."));
+        card.append(row, d);
+        return card;
+      }),
     );
     box("signIns").checked = signIns.signIns;
     $("signInActions").hidden = !signIns.signIns && !signIns.hasSignIns;
@@ -140,6 +172,13 @@ export function createTasks({ call, toast, opened, openFile }: Tools) {
     attempt(async () => {
       await call("putSchedule", { kind, what: kind === "web" ? box("scheduleWeb").value : box("scheduleWhat").value, when: when === "every" ? { every: Number(box("scheduleMinutes").value) } : { time: box("scheduleTime").value, days } });
       box("scheduleWhat").value = "";
+    });
+  };
+  $<HTMLFormElement>("attemptForm").onsubmit = (e) => {
+    e.preventDefault();
+    attempt(async () => {
+      await call("attemptAdd", box("attemptWhat").value);
+      box("attemptWhat").value = "";
     });
   };
   $<HTMLFormElement>("saveWeb").onsubmit = (e) => {

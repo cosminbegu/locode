@@ -1,4 +1,4 @@
-import { chmodSync, copyFileSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { build } from "esbuild";
 
@@ -31,6 +31,11 @@ await Promise.all([
     loader: { ".ttf": "file" },
   }),
 ]);
+// Language servers for Python and JavaScript, without their parts that locode does not use.
+const serve = (from, to, keep = () => true) => cpSync(`node_modules/${from}`, `dist/servers/${to}`, { recursive: true, filter: (f) => !f.endsWith(".map") && keep(f.replaceAll("\\", "/")) });
+serve("pyright", "pyright", (f) => !/\/pyright\/node_modules/.test(f));
+serve("typescript-language-server", "typescript-language-server");
+serve("typescript5", "typescript5", (f) => !/\/typescript5\/bin|\/lib\/(_?tsc\.js|[a-z]{2}(-[a-z]+)?$)/i.test(f));
 // The package ships this helper without the permission macOS needs to start it.
 for (const cpu of ["arm64", "x64"]) chmodSync(`node_modules/node-pty/prebuilds/darwin-${cpu}/spawn-helper`, 0o755);
 copyFileSync("gui/index.html", "dist/ui/index.html");

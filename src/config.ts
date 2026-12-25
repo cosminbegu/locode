@@ -61,6 +61,8 @@ export type Config = {
   offline: boolean;
   /** Tells you when the model has finished or needs you, while you are in another window. */
   notify: boolean;
+  /** Which speech model turns your voice into text. Empty until you choose one. */
+  voice: "" | "small" | "large";
   /** Stays open without a window while there are scheduled tasks. */
   background: boolean;
   /** Asks GitHub once a day whether there is a new version. */
@@ -104,6 +106,7 @@ const defaults: Config = {
   sandbox: "off",
   offline: false,
   notify: true,
+  voice: "",
   background: false,
   checkUpdates: false,
   roles: {},

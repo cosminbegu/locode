@@ -279,3 +279,18 @@ label.item { cursor: pointer; }
 #runList summary small { color: var(--muted); flex: none; }
 #runList .ok { color: var(--green); } #runList .failed { color: var(--red); } #runList .running { color: var(--yellow); }
 #runList pre { max-height: 320px; overflow: auto; margin: 8px 0; padding: 10px; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 var(--mono); background: var(--panel); border-radius: 6px; }
+#mic[data-state="recording"] { color: var(--red); background: var(--raised); }
+#mic[data-state="busy"] { color: var(--yellow); }
+#problems.bad { color: var(--red); }
+.attempt { border-top: 1px solid var(--border); padding-bottom: 8px; }
+.attempt .item { border: 0; }
+.attempt .item > strong { flex: 0 0 64px; }
+.attempt .ok { color: var(--green); } .attempt .failed { color: var(--red); } .attempt .running, .attempt .waiting { color: var(--yellow); }
+.attempt summary { cursor: pointer; color: var(--muted); }
+.attempt pre { max-height: 320px; overflow: auto; margin: 8px 0 0; padding: 10px; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 var(--mono); background: var(--panel); border-radius: 6px; }
+#difference { width: 92vw; height: 88vh; max-width: none; max-height: none; padding: 0; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 10px; }
+#difference[open] { display: flex; flex-direction: column; }
+#difference::backdrop { background: rgb(0 0 0 / 0.5); }
+#difference header { display: flex; justify-content: space-between; gap: 10px; padding: 10px; }
+#difference select { font: inherit; color: var(--text); background: var(--raised); border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; min-width: 0; }
+#differenceView { flex: 1; min-height: 0; }
