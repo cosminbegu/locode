@@ -1,4 +1,8 @@
-export type Backend = { kind: "llama" | "ollama"; url: string; model: string; label: string; ctx: number; vision?: boolean };
+import { explain, resolveKey } from "./services.ts";
+
+/** What a service turned out not to accept, learned from its first error. */
+type Quirks = { noUsage?: boolean; noThinking?: boolean; reasoning?: "always" | "never" };
+export type Backend = { kind: "llama" | "ollama" | "openai"; url: string; model: string; label: string; ctx: number; vision?: boolean; service?: string; key?: string; quirks?: Quirks };
 
 export type ToolCall = { id: string; name: string; args: Record<string, any>; error?: string };
 
@@ -130,13 +134,23 @@ export function recoverToolCalls(text: string, known: Set<string>): { calls: Too
   return { calls, rest: rest.trim() };
 }
 
+/** Services differ in the details. Notes what this one objected to, and says whether another try makes sense. */
+function adapt(b: Backend, error: string): boolean {
+  const q = (b.quirks ??= {});
+  if (/reasoning_content/.test(error) && q.reasoning !== "never") q.reasoning = q.reasoning ? "never" : "always";
+  else if (/stream_options|include_usage/.test(error) && !q.noUsage) q.noUsage = true;
+  else if (/thinking/i.test(error) && !q.noThinking) q.noThinking = true;
+  else return false;
+  return true;
+}
+
 export async function chat(b: Backend, messages: Message[], opts: ChatOptions = {}): Promise<ChatResult> {
   const tools = opts.tools?.map((t) => ({ type: "function", function: t }));
   const out: ChatResult = { content: "", reasoning: "", toolCalls: [], truncated: false };
   const text = (t?: string) => t && ((out.content += t), opts.onText?.(t));
   const think = (t?: string) => t && ((out.reasoning += t), opts.onReasoning?.(t));
 
-  const wire = messages.map((m) => {
+  const wire = () => messages.map((m) => {
     const w: any = { role: m.role, content: m.content };
     if (m.images?.length) {
       // The conversation may have moved from a model that sees images to one that does not.
@@ -151,15 +165,27 @@ export async function chat(b: Backend, messages: Message[], opts: ChatOptions = 
         function: { name: c.name, arguments: b.kind === "ollama" ? c.args : JSON.stringify(c.args) },
       }));
     if (m.role === "tool") b.kind === "ollama" ? (w.tool_name = m.toolName) : (w.tool_call_id = m.toolCallId);
-    if (m.reasoning) w[b.kind === "ollama" ? "thinking" : "reasoning_content"] = m.reasoning;
+    if (b.kind === "openai") {
+      if (m.role === "assistant" && b.quirks?.reasoning !== "never" && (m.reasoning || b.quirks?.reasoning === "always")) w.reasoning_content = m.reasoning ?? "";
+    } else if (m.reasoning) w[b.kind === "ollama" ? "thinking" : "reasoning_content"] = m.reasoning;
     return w;
   });
 
-  const body: any =
-    b.kind === "llama"
+  const body = (): any =>
+    b.kind === "openai"
       ? {
           model: b.model,
-          messages: wire,
+          messages: wire(),
+          tools,
+          stream: true,
+          ...(b.quirks?.noUsage ? {} : { stream_options: { include_usage: true } }),
+          // Only these services document this switch, and others reject fields they do not know.
+          ...(opts.thinking === false && !b.quirks?.noThinking && /(^|\.)(deepseek\.com|z\.ai|bigmodel\.cn)$/.test(new URL(b.url).hostname) ? { thinking: { type: "disabled" } } : {}),
+        }
+      : b.kind === "llama"
+      ? {
+          model: b.model,
+          messages: wire(),
           tools,
           stream: true,
           stream_options: { include_usage: true },
@@ -170,7 +196,7 @@ export async function chat(b: Backend, messages: Message[], opts: ChatOptions = 
         }
       : {
           model: b.model,
-          messages: wire,
+          messages: wire(),
           tools,
           stream: true,
           ...(opts.thinking === false ? { think: false } : {}),
@@ -178,18 +204,26 @@ export async function chat(b: Backend, messages: Message[], opts: ChatOptions = 
           options: { num_ctx: opts.numCtx ?? 16384, temperature: 0.3, num_predict: opts.maxTokens ?? 8192 },
         };
 
-  const res = await fetch(b.url + (b.kind === "llama" ? "/v1/chat/completions" : "/api/chat"), {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    signal: opts.signal,
-  });
-  if (!res.ok) throw new Error(`Model server error ${res.status}: ${(await res.text()).slice(0, 400)}`);
+  const key = b.kind === "openai" && b.key ? resolveKey(b.key) : "";
+  const post = () =>
+    fetch(b.url + { llama: "/v1/chat/completions", openai: "/chat/completions", ollama: "/api/chat" }[b.kind], {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) },
+      body: JSON.stringify(body()),
+      signal: opts.signal,
+    });
+  let res = await post();
+  for (let tries = 0; !res.ok; tries++) {
+    const text = await res.text();
+    if (b.kind !== "openai") throw new Error(`Model server error ${res.status}: ${text.slice(0, 400)}`);
+    if (tries >= 3 || (res.status !== 400 && res.status !== 422) || !adapt(b, text)) throw new Error(explain(res.status, text, b.service ?? "The service"));
+    res = await post();
+  }
 
   const partial: { id: string; name: string; args: string }[] = [];
   let finished = false;
   for await (let line of lines(res)) {
-    if (b.kind === "llama") {
+    if (b.kind !== "ollama") {
       if (!line.startsWith("data:")) continue;
       line = line.slice(5).trim();
       if (line === "[DONE]") {
@@ -216,7 +250,7 @@ export async function chat(b: Backend, messages: Message[], opts: ChatOptions = 
     }
 
     const choice = j.choices?.[0];
-    think(choice?.delta?.reasoning_content);
+    think(choice?.delta?.reasoning_content ?? choice?.delta?.reasoning);
     text(choice?.delta?.content);
     for (const c of choice?.delta?.tool_calls ?? []) {
       const p = (partial[c.index ?? 0] ??= { id: "", name: "", args: "" });

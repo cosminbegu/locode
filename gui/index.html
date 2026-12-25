@@ -93,7 +93,7 @@
         </form>
       </section>
     </main>
-    <footer id="status"><button id="terminalButton">Terminal</button><span id="where"></span><span id="info"></span><button id="context" title="Summarize the conversation to free up context"></button><span id="release"></span></footer>
+    <footer id="status"><button id="terminalButton">Terminal</button><span id="where"></span><span id="info"></span><span id="online" title="Your messages and the files the model reads are sent to this service"></span><button id="context" title="Summarize the conversation to free up context"></button><span id="release"></span></footer>
     <section id="settings" aria-label="Settings" hidden>
       <div class="page">
         <header><h1>Settings</h1><button id="closeSettings">Done</button></header>
@@ -105,6 +105,19 @@
         <p><strong id="backupWhere"></strong> <span id="backupState" class="hint"></span></p>
         <div id="backupActions" class="actions"></div>
         <p id="driveHint" class="hint">Google Drive was not found on this computer. Install Google Drive for desktop from google.com/drive/download and sign in. A Use Google Drive button then appears here.</p>
+        <h2>Model services</h2>
+        <p>Besides local models, you can use any service with an OpenAI-compatible API, such as DeepSeek or GLM, or a server on your network. With an online service, your messages and the project files the model reads are sent to that company, and it may charge you.</p>
+        <div id="serviceList" class="list"></div>
+        <form id="serviceForm" autocomplete="off">
+          <label>Service <select id="servicePreset"></select></label>
+          <label>Name <input id="serviceName" required maxlength="40" /></label>
+          <label class="wide">API address <input id="serviceUrl" required spellcheck="false" placeholder="https://api.example.com/v1" /></label>
+          <label class="wide">API key <input id="serviceKey" type="password" autocomplete="off" placeholder="Leave empty if the server needs none" /></label>
+          <label class="wide">Models, one per line. Leave empty to use every model the service lists <textarea id="serviceModels" rows="2" spellcheck="false"></textarea></label>
+          <label>Context window, if the service does not say <input id="serviceContext" type="number" min="4096" value="131072" /></label>
+          <label class="check"><input id="serviceVision" type="checkbox" /> These models can read images</label>
+          <button class="primary">Connect</button>
+        </form>
         <h2>Instructions</h2>
         <p>Tell the model how to work: your role, your rules, the tone you want. The selected instructions are sent with every request in all projects. For rules that belong to one project, add an AGENTS.md file to it instead.</p>
         <div class="actions">

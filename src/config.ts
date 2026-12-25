@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { ServerConfig } from "./mcp.ts";
+import type { Service } from "./services.ts";
 
 export type Prompt = { name: string; text: string };
 
@@ -36,6 +37,8 @@ export type Config = {
   prompts: Prompt[];
   /** Name of the instructions in use, or empty for none. */
   activePrompt: string;
+  /** Online or self-hosted services with an OpenAI-compatible API. */
+  services: Service[];
 };
 
 const defaults: Config = {
@@ -62,6 +65,7 @@ const defaults: Config = {
     },
   ],
   activePrompt: "",
+  services: [],
 };
 
 export const configPath = process.env.LOCODE_CONFIG ?? join(homedir(), ".config", "locode", "config.json");

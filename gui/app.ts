@@ -424,6 +424,7 @@ function renderEntry(e: Entry) {
 function drawStatus(s: Status) {
   status = s;
   $("model").textContent = s.model || "Choose a model";
+  $("online").textContent = s.online && `Online: ${s.online}`;
   $("model").title = s.model ? `${s.model} (click to change)` : "No model is running";
   $<HTMLInputElement>("think").checked = s.thinking;
   $<HTMLInputElement>("allowAll").checked = s.allowAll;
@@ -940,9 +941,11 @@ palette.onclick = (e) => e.target === palette && palette.close();
 async function chooseModel() {
   if (!root) return toast("Open a folder first.");
   const list = await call<ModelChoice[]>("models");
-  if (!list.length) return toast("No models were found. Start Ollama, or put a .gguf file in your home folder.");
+  if (!list.length) return toast("No models were found. Start Ollama, put a .gguf file in your home folder, or add a model service in Settings.");
   openPalette("Choose a model", (q) =>
-    list.filter((m) => m.label.toLowerCase().includes(q.toLowerCase())).map((m) => ({ label: `${m.active ? "● " : ""}${m.label}`, detail: m.detail, run: () => run(call("useModel", m.id)) })),
+    list.filter((m) => `${m.label} ${m.detail}`.toLowerCase().includes(q.toLowerCase()))
+      .slice(0, 100)
+      .map((m) => ({ label: `${m.active ? "● " : ""}${m.label}`, detail: m.detail, run: () => run(call("useModel", m.id)) })),
   );
 }
 
@@ -953,6 +956,7 @@ const settings = createSettings({
   toast,
   pick: (title, list) => openPalette(title, (q) => list.filter((o) => `${o.label} ${o.detail}`.toLowerCase().includes(q.toLowerCase()))),
   opened: () => palette.close(),
+  chooseModel: () => run(chooseModel()),
 });
 
 const commands: Record<string, () => void> = {

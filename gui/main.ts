@@ -171,6 +171,9 @@ const handlers: Record<string, (...args: any[]) => unknown> = {
   openConversation: (id) => need().openConversation(String(id)),
   deleteConversation: (id) => need().deleteConversation(String(id)),
   compact: (focus) => void need().compact(String(focus ?? "")),
+  addService: (s) =>
+    need().addService({ name: String(s.name).trim(), url: String(s.url).trim(), key: String(s.key).trim(), models: (s.models as unknown[]).map(String), context: Math.max(4096, Number(s.context) || 131_072), vision: s.vision === true }),
+  removeService: (name) => need().removeService(String(name)),
   settings: () => need().settings(),
   changeSettings: (patch) => need().changeSettings(Object(patch)),
   chooseBackup: async () => {

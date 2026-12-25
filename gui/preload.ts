@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from "electron";
 
-const CALLS = ["chooseFolder", "read", "write", "create", "unsaved", "unsavedCount", "complete", "send", "stop", "decide", "newChat", "undoTurn", "thinking", "allowAll", "terminalStart", "terminalWrite", "terminalResize", "terminalStop", "runFile", "runScript", "conversations", "openConversation", "deleteConversation", "compact", "settings", "changeSettings", "chooseBackup", "restoreBackup", "addServer", "removeServer", "switchServer", "restartServer", "findPlugins", "installPlugin", "removePlugin", "switchPlugin", "choosePluginFolder", "models", "useModel", "setup"];
+const CALLS = ["chooseFolder", "read", "write", "create", "unsaved", "unsavedCount", "complete", "send", "stop", "decide", "newChat", "undoTurn", "thinking", "allowAll", "terminalStart", "terminalWrite", "terminalResize", "terminalStop", "runFile", "runScript", "conversations", "openConversation", "deleteConversation", "compact", "addService", "removeService", "settings", "changeSettings", "chooseBackup", "restoreBackup", "addServer", "removeServer", "switchServer", "restartServer", "findPlugins", "installPlugin", "removePlugin", "switchPlugin", "choosePluginFolder", "models", "useModel", "setup"];
 
 contextBridge.exposeInMainWorld("locode", {
   platform: process.platform,

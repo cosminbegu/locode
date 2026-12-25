@@ -169,3 +169,6 @@ main { flex: 1; display: flex; min-height: 0; }
 #settings select { font: inherit; color: var(--text); background: var(--raised); border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; min-width: 240px; }
 .stack { display: flex; flex-direction: column; gap: 10px; }
 .stack label { display: flex; flex-direction: column; gap: 4px; color: var(--muted); }
+#settings form label.check { flex-direction: row; align-items: center; padding-bottom: 6px; }
+#serviceForm label:not(.wide):not(.check) { flex: 1 1 200px; }
+#online { color: var(--yellow); }

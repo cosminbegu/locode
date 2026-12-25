@@ -1,6 +1,6 @@
 import type { Extensions, SettingsView } from "../src/session.ts";
 
-type Tools = { call<T = any>(name: string, ...args: unknown[]): Promise<T>; toast(text: string): void; pick(title: string, options: { label: string; detail?: string; run: () => void }[]): void; opened(): void };
+type Tools = { call<T = any>(name: string, ...args: unknown[]): Promise<T>; toast(text: string): void; pick(title: string, options: { label: string; detail?: string; run: () => void }[]): void; opened(): void; chooseModel(): void };
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -12,7 +12,7 @@ function el(tag: string, cls = "", text = ""): HTMLElement {
 }
 
 /** The settings page. Everything on it takes effect at once, so there is no save button. */
-export function createSettings({ call, toast, pick, opened }: Tools) {
+export function createSettings({ call, toast, pick, opened, chooseModel }: Tools) {
   let extensions: Extensions = { commands: [], servers: [], plugins: [] };
   let view: SettingsView | null = null;
 
@@ -50,6 +50,71 @@ export function createSettings({ call, toast, pick, opened }: Tools) {
       attempt(() => call("changeSettings", { [f.key]: f.list ? lines(v) : Number(v) }).then(() => refresh()));
     };
   for (const [id, key] of [["setCompact", "autoCompact"], ["setComplete", "autocomplete"]] as const) $(id).onchange = () => attempt(() => call("changeSettings", { [key]: $<HTMLInputElement>(id).checked }));
+
+  const PRESETS: [string, string][] = [
+    ["Other", ""],
+    ["DeepSeek", "https://api.deepseek.com"],
+    ["GLM (Z.ai)", "https://api.z.ai/api/paas/v4"],
+    ["GLM Coding Plan (Z.ai)", "https://api.z.ai/api/coding/paas/v4"],
+    ["GLM (China)", "https://open.bigmodel.cn/api/paas/v4"],
+    ["Kimi (Moonshot)", "https://api.moonshot.ai/v1"],
+    ["Mistral", "https://api.mistral.ai/v1"],
+    ["OpenAI", "https://api.openai.com/v1"],
+    ["OpenRouter", "https://openrouter.ai/api/v1"],
+  ];
+  $("servicePreset").append(...PRESETS.map(([n]) => el("option", "", n)));
+  const field = (id: string) => $<HTMLInputElement>(id);
+  $("servicePreset").onchange = () => {
+    const [name, url] = PRESETS.find(([n]) => n === field("servicePreset").value)!;
+    field("serviceName").value = url && name;
+    field("serviceUrl").value = url;
+    field(url ? "serviceKey" : "serviceName").focus();
+  };
+  $("serviceForm").onsubmit = (e) => {
+    e.preventDefault();
+    attempt(async () => {
+      toast("Connecting…");
+      const n = await call<number>("addService", {
+        name: field("serviceName").value,
+        url: field("serviceUrl").value,
+        key: field("serviceKey").value,
+        models: lines(field("serviceModels").value),
+        context: field("serviceContext").value,
+        vision: field("serviceVision").checked,
+      });
+      toast(`Connected. ${n} ${n === 1 ? "model is" : "models are"} available.`);
+      $<HTMLFormElement>("serviceForm").reset();
+      hide();
+      chooseModel();
+    });
+  };
+  function drawServices() {
+    $("serviceList").replaceChildren(
+      ...view!.services.map((s) => {
+        const row = el("div", "item");
+        const about = el("div", "about");
+        about.append(el("strong", "", s.name), el("small", "", `${s.models.length} ${s.models.length === 1 ? "model" : "models"}${s.hasKey ? " · key saved" : ""}`), el("code", "", s.url));
+        about.title = s.models.slice(0, 40).join(", ");
+        row.append(
+          about,
+          button("Edit", async () => {
+            field("servicePreset").value = "Other";
+            field("serviceName").value = s.name;
+            field("serviceUrl").value = s.url;
+            field("serviceModels").value = s.models.length <= 10 ? s.models.join("\n") : "";
+            field("serviceKey").placeholder = s.hasKey ? "Leave empty to keep the saved key" : "Leave empty if the server needs none";
+            field("serviceKey").focus();
+          }),
+          button("Remove", async () => {
+            if (!confirm(`Remove ${s.name} and its saved key?`)) return;
+            await call("removeService", s.name);
+            await refresh();
+          }),
+        );
+        return row;
+      }),
+    );
+  }
 
   const change = (patch: Partial<SettingsView>) => attempt(() => call("changeSettings", patch).then(() => refresh(true)));
   const current = () => view?.prompts.find((p) => p.name === view!.activePrompt);
@@ -96,6 +161,7 @@ export function createSettings({ call, toast, pick, opened }: Tools) {
     $<HTMLInputElement>("setCompact").checked = view.autoCompact;
     $<HTMLInputElement>("setComplete").checked = view.autocomplete;
     if (rejected || !$("promptEdit").contains(document.activeElement)) drawPrompts();
+    drawServices();
     drawBackup();
     $("chatFolder").textContent = view.conversationsDir;
     $("chatList").replaceChildren(

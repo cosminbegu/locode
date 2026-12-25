@@ -11,6 +11,7 @@ import { McpHub, parseServers, type ServerConfig, type ServerEntry, type ServerI
 import { type Command, expandCommand, findPlugins, installPlugin, loadPlugins, type Plugin, projectCommands, readSkill, removePlugin } from "./plugins.ts";
 import { type Backend, type FimTarget, infill, type Message, probe, type ToolCall } from "./llm.ts";
 import { CodeIndex, listEmptyFolders, listFiles } from "./search.ts";
+import { connect, isPrivate, serviceBackends } from "./services.ts";
 import { findGgufs, Servers } from "./servers.ts";
 import { type ConversationInfo, Conversations, googleDriveFolders, repair } from "./store.ts";
 import { type Approval, clip, resolveInside, runShell } from "./tools.ts";
@@ -20,6 +21,8 @@ export type Attachment = { name: string; text?: string; image?: string };
 export type Status = {
   root: string;
   model: string;
+  /** Name of the online service that receives the conversation, or empty for a local model. */
+  online: string;
   running: "" | "working" | "thinking" | "approval";
   thinkingText: string;
   /** Milliseconds spent on the current request, without time spent waiting for approval. */
@@ -41,7 +44,7 @@ export type Status = {
   prompt: string;
 };
 export type Extensions = { commands: { name: string; description: string }[]; servers: ServerInfo[]; plugins: { name: string; description: string; version: string; enabled: boolean; summary: string; problem: string }[] };
-export type SettingsView = Pick<Config, "contextLimit" | "maxSteps" | "autoCompact" | "autocomplete" | "backupDir" | "chatUrls" | "modelDirs" | "prompts" | "activePrompt"> & { googleDrive: string[]; conversationsDir: string };
+export type SettingsView = Pick<Config, "contextLimit" | "maxSteps" | "autoCompact" | "autocomplete" | "backupDir" | "chatUrls" | "modelDirs" | "prompts" | "activePrompt"> & { googleDrive: string[]; conversationsDir: string; services: { name: string; url: string; models: string[]; hasKey: boolean }[] };
 export type SessionEvent =
   | { type: "entry"; entry: Entry }
   | { type: "entries"; entries: Entry[] }
@@ -78,7 +81,7 @@ export class Session {
   private allowed = new Set<string>();
   private allowAll = false;
   /** Choices for this project that stay on this computer. */
-  private choices: { allowAll?: boolean; imported?: boolean; allowedServers?: string[] } = {};
+  private choices: { allowAll?: boolean; imported?: boolean; allowedServers?: string[]; serviceModel?: string } = {};
   private store: Conversations;
   private conversation = newConversation();
   private backupState = "";
@@ -118,7 +121,8 @@ export class Session {
     await this.refreshFiles();
     this.status();
     const [backends] = await Promise.all([this.servers.backends(), this.startHelpers()]);
-    if (backends[0]) this.useBackend(backends[0]);
+    const chosen = this.serviceModel(this.choices.serviceModel);
+    if (chosen ?? backends[0]) this.useBackend(chosen ?? backends[0]);
     this.status();
   }
 
@@ -156,6 +160,7 @@ export class Session {
         status: {
           root: this.root,
           model: a?.backend.label ?? "",
+          online: a?.backend.kind === "openai" && !isPrivate(a.backend.url) ? (a.backend.service ?? "") : "",
           running: !this.running ? "" : this.approval ? "approval" : this.thinkingText ? "thinking" : "working",
           thinkingText: this.thinkingText,
           workedMs: this.worked(),
@@ -339,7 +344,8 @@ export class Session {
 
   settings(): SettingsView {
     const { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt } = this.cfg;
-    return { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, googleDrive: googleDriveFolders(), conversationsDir: join(this.root, ".locode", "conversations") };
+    return { contextLimit, maxSteps, autoCompact, autocomplete, backupDir, chatUrls, modelDirs, prompts, activePrompt, googleDrive: googleDriveFolders(), conversationsDir: join(this.root, ".locode", "conversations"), // The keys stay out of the window.
+      services: this.cfg.services.map((s) => ({ name: s.name, url: s.url, models: s.models.map((m) => m.id), hasKey: !!s.key })) };
   }
 
   async changeSettings(patch: Record<string, unknown>) {
@@ -765,7 +771,8 @@ export class Session {
     let reply: Entry | null = null;
     let tool: Entry | null = null;
     try {
-      if (!this.agent || !(await probe(this.agent.backend.url)).length) {
+      // A local model that is gone may be replaced by another local one, but never by an online service.
+      if (!this.agent || (this.agent.backend.kind !== "openai" && !(await probe(this.agent.backend.url)).length)) {
         const [b] = await this.servers.backends();
         if (!b) throw new Error("No chat model is running. Choose one from the model menu above the chat.");
         this.useBackend(b);
@@ -840,7 +847,7 @@ export class Session {
       );
     } catch (e) {
       if (ctl.signal.aborted) this.add("notice", "Stopped.");
-      else this.add("error", (e as Error).message === "fetch failed" ? "Lost the connection to the model server." : (e as Error).message);
+      else this.add("error", (e as Error).message === "fetch failed" ? `Lost the connection to ${this.agent?.backend.service ?? "the model server"}.` : (e as Error).message);
     }
     this.add("notice", `Worked for ${formatDuration(this.worked())}`);
     if (checkpoint.size) this.checkpoints.push(checkpoint);
@@ -920,8 +927,10 @@ export class Session {
   async models(): Promise<ModelChoice[]> {
     const live = await this.servers.backends();
     const now = this.agent?.backend;
+    const same = (b: Backend) => b.url === now?.url && b.model === now.model;
     return [
-      ...live.map((b) => ({ id: `live:${b.url}|${b.model}`, label: b.label, detail: `Running in ${b.kind === "ollama" ? "Ollama" : "llama.cpp"}`, active: b.url === now?.url && b.model === now.model })),
+      ...live.map((b) => ({ id: `live:${b.url}|${b.model}`, label: b.label, detail: `Running in ${b.kind === "ollama" ? "Ollama" : "llama.cpp"}`, active: same(b) })),
+      ...serviceBackends(this.cfg.services).map((b) => ({ id: `api:${b.service}|${b.model}`, label: b.label, detail: `${b.service}, ${isPrivate(b.url) ? "your network" : "online"}`, active: same(b) })),
       ...findGgufs(this.cfg.modelDirs)
         .filter((g) => !live.some((b) => b.label === g.name || b.label === basename(g.path, ".gguf")))
         .map((g) => ({ id: `file:${g.path}`, label: g.name, detail: `Start it, needs about ${Math.ceil(g.gb * 1.1)} GB of memory`, active: false })),
@@ -945,8 +954,46 @@ export class Session {
     this.status();
   }
 
+  private serviceModel(id?: string): Backend | undefined {
+    return id ? serviceBackends(this.cfg.services).find((b) => `api:${b.service}|${b.model}` === id) : undefined;
+  }
+
+  async addService(typed: Parameters<typeof connect>[0]): Promise<number> {
+    if (!/^[^|\n]{1,40}$/.test(typed.name)) throw new Error("Give the service a short name.");
+    const old = this.cfg.services.find((s) => s.name === typed.name);
+    // An empty key field keeps the saved key, but only for the same address.
+    const made = await connect({ ...typed, key: typed.key || (old && new URL(old.url).origin === new URL(typed.url).origin ? old.key : "") });
+    this.saveServices([...this.cfg.services.filter((s) => s !== old), made]);
+    return made.models.length;
+  }
+
+  removeService(name: string) {
+    this.saveServices(this.cfg.services.filter((s) => s.name !== name));
+  }
+
+  private saveServices(services: Config["services"]) {
+    saveConfig({ services });
+    this.cfg.services = services;
+    const now = this.agent?.backend;
+    if (now?.kind !== "openai" || this.running) return;
+    const next = this.serviceModel(`api:${now.service}|${now.model}`);
+    if (next) return this.useBackend(next);
+    this.keepMessages();
+    this.agent = null;
+    this.status();
+  }
+
+  /** Holds on to the conversation while no model is chosen. */
+  private keepMessages() {
+    this.restored = this.agent?.messages.slice(1) ?? this.restored;
+  }
+
   async useModel(id: string) {
     if (this.running) return;
+    const online = this.serviceModel(id);
+    this.choices.serviceModel = online ? id : undefined;
+    this.saveChoices();
+    if (online) return this.useBackend(online);
     if (id.startsWith("live:")) {
       const b = (await this.servers.backends()).find((x) => `live:${x.url}|${x.model}` === id);
       if (b) this.useBackend(b);

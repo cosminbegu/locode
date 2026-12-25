@@ -97,7 +97,7 @@ export class Agent {
 
   /** Replaces the conversation with a summary the model writes. Returns the summary. */
   async summarize(signal: AbortSignal, focus = "", working = false): Promise<string> {
-    const ask: Message[] = [...this.messages.map(({ reasoning: _, ...m }) => m), { role: "user", content: SUMMARY_REQUEST + (focus && `\nThe user asked to keep this in particular: ${focus}`) }];
+    const ask: Message[] = [...this.messages.map(({ reasoning, ...m }) => (this.backend.kind === "openai" && reasoning ? { ...m, reasoning } : m)), { role: "user", content: SUMMARY_REQUEST + (focus && `\nThe user asked to keep this in particular: ${focus}`) }];
     // The tools stay in the request so the server can reuse the prompt it has already read.
     const call = (tools?: ToolSpec[]) => chat(this.backend, ask, { tools, signal, thinking: false, maxTokens: Math.min(this.reserve, 3000), numCtx: this.window });
     let r = await call(this.tools);
@@ -219,7 +219,8 @@ export class Agent {
   }
 
   async run(input: string, ctx: ToolContext, ev: AgentEvents, signal: AbortSignal, images: string[] = []): Promise<void> {
-    for (const m of this.messages) delete m.reasoning;
+    // Local servers do better without old reasoning. Services such as DeepSeek reject requests that lack it.
+    if (this.backend.kind !== "openai") for (const m of this.messages) delete m.reasoning;
     this.request = input;
     this.messages.push({ role: "user", content: input, ...(images.length ? { images } : {}) });
     const seen = new Map<string, { count: number; result: string; message: Message }>();

@@ -1,6 +1,6 @@
 # locode
 
-A desktop code editor for AI models that run on your own computer, through [llama.cpp](https://github.com/ggml-org/llama.cpp) or [Ollama](https://ollama.com). Your code and conversations go to your local model server, not to a cloud AI service.
+A desktop code editor made for AI models that run on your own computer, through [llama.cpp](https://github.com/ggml-org/llama.cpp) or [Ollama](https://ollama.com). Your code and conversations go to your local model server. Nothing is sent to an online AI service unless you add one yourself.
 
 > Early version. It is developed and tested on an Apple Silicon Mac. The Windows build has not been tested yet, and Ollama support has only been tested against a simulated server.
 
@@ -12,6 +12,7 @@ A desktop code editor for AI models that run on your own computer, through [llam
 - **Attach files** by dragging them into the chat, pasting an image, or typing `@` and a file name. Images need a model with vision.
 - **Saved conversations.** Every chat is kept in the project's `.locode` folder and can be reopened from **History**. Git ignores that folder. You can also copy chats to a backup folder, such as one Google Drive for desktop keeps in sync, and restore them from there.
 - **Compact.** `/compact` replaces a long conversation with a summary and your own messages, and happens automatically when the context is nearly full.
+- **Other model services.** Connect any service with an OpenAI-compatible API, such as DeepSeek, GLM or OpenRouter, or a server on your network. The status bar shows when a conversation goes to an online service.
 - **Your own instructions.** Keep several sets of instructions for the model and switch between them with `/prompt`. They are sent with every request.
 - **MCP servers and plugins.** Add MCP servers by command or web address, and use the commands, skills and MCP servers of Claude Code plugins. Plugin hooks and agents are not supported, and neither are MCP servers that need a browser sign-in.
 - **Terminal and Run button** for the open file or a `package.json` script.
@@ -67,7 +68,9 @@ Every setting is listed in [src/config.ts](src/config.ts).
 
 **Allow all** lets the model run any command with your user account's permissions, without asking. File edits are limited to the project folder, but commands are not. Undo covers file edits only, not what a command or MCP server did. The setting is remembered for each project.
 
-MCP servers you add yourself start with the app. Servers that come with a project or a plugin stay off until you switch them on, because starting one runs a program on your computer. Tokens you enter for a server are stored as plain text in the settings file, which only your user account can read.
+MCP servers you add yourself start with the app. Servers that come with a project or a plugin stay off until you switch them on, because starting one runs a program on your computer. Tokens and API keys you enter are stored as plain text in the settings file, which only your user account can read. To keep an API key out of that file, enter `${NAME}` and set an environment variable with that name.
+
+With an online model service, your messages and every file the model reads are sent to that company. locode never switches from a local model to an online one by itself.
 
 ## Development
 
